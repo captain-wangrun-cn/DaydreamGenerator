@@ -3,7 +3,7 @@
 import { useEffect, useMemo, useRef, useState, useTransition } from "react";
 import { createEmptyCard, isShareableCard, normalizeCard, type CharacterCardV2 } from "@/lib/card-schema";
 import { WrisAuthBadge } from "@/components/wris-auth-badge";
-import { copy, isUiLanguage, languageOptions, uiLocale } from "@/lib/i18n";
+import { copy, isUiLanguage, languageOptions, uiLocale, type AppStrings } from "@/lib/i18n";
 import { LlmRequestError, sendLlmTurn, makeLocalDraft, unsupportedMediaWarning } from "@/lib/llm/providers";
 import type { AskQuestion, CardMode, ChatMessage, LlmConfig, LlmProgressEvent, LlmTurnResult, MediaAttachment, ProviderId, UiLanguage } from "@/lib/llm/types";
 import { filesToAttachments, clearMediaStore, loadMediaFromStore, saveMediaToStore } from "@/lib/media";
@@ -36,8 +36,31 @@ const providerDefaults: Record<ProviderId, { model: string; baseUrl: string; lab
     label: "OpenAI-Compatible",
     model: "local-model",
     baseUrl: "http://localhost:8000/v1"
+  },
+  wris: {
+    label: "wris 账户通道（免费）",
+    model: "high",
+    baseUrl: ""
   }
 };
+
+// wris 账户通道中转（与 worker 部署一致；登录 Cookie 自动携带）
+const WRIS_AI_RELAY = process.env.NEXT_PUBLIC_WRIS_AI_RELAY || "https://api.wris.me";
+const AUTH_ORIGIN = "https://auth.wris.me";
+
+type WrisUser = { sub: string; provider: string; name: string; login: string; avatar: string | null };
+
+type WrisQuotaInfo = {
+  configured?: boolean;
+  used?: number;
+  limit?: number;
+  remaining?: number;
+  tiers?: string[];
+  rpm?: number;
+};
+
+// wris 通道档位（服务端把档位映射到真实模型，界面不出现模型名）
+const WRIS_TIER_KEYS = ["high", "medium", "low"] as const;
 
 const initialConfig: LlmConfig = {
   provider: "openai",
@@ -154,6 +177,43 @@ export function CardGenerator() {
   const [searchLogs, setSearchLogs] = useState<string[]>([]);
   const [thinking, setThinking] = useState("");
   const [streamedText, setStreamedText] = useState("");
+  const [wrisUser, setWrisUser] = useState<WrisUser | null>(null);
+  const [wrisReady, setWrisReady] = useState(false);
+  const [wrisInfo, setWrisInfo] = useState<WrisQuotaInfo | null>(null);
+
+  // 选中 wris 账户通道时：拉登录态与免费额度；模型留空时用中转的默认模型
+  useEffect(() => {
+    if (config.provider !== "wris") {
+      setWrisReady(false);
+      return;
+    }
+    let cancelled = false;
+    fetch("/api/wris/me", { cache: "no-store" })
+      .then((r) => r.json())
+      .then((d: { user: WrisUser | null }) => {
+        if (!cancelled) setWrisUser(d.user ?? null);
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (!cancelled) setWrisReady(true);
+      });
+    fetch(`${WRIS_AI_RELAY}/ai/quota`, { credentials: "include" })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((q: WrisQuotaInfo | null) => {
+        if (cancelled || !q) return;
+        setWrisInfo(q);
+        const tiers = Array.isArray(q.tiers) && q.tiers.length ? q.tiers : [...WRIS_TIER_KEYS];
+        setConfig((current) => (
+          current.provider === "wris" && !tiers.includes(current.model)
+            ? { ...current, model: tiers[0] }
+            : current
+        ));
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [config.provider]);
   const [lastCheckpoint, setLastCheckpoint] = useState<{ searches: string[]; messages: ChatMessage[] } | null>(null);
   const [availableModels, setAvailableModels] = useState<string[] | null>(null);
   const [modelsLoading, setModelsLoading] = useState(false);
@@ -176,9 +236,11 @@ export function CardGenerator() {
   const [editError, setEditError] = useState("");
   const [isEditing, setIsEditing] = useState(false);
   const [editPendingCard, setEditPendingCard] = useState<CharacterCardV2 | null>(null);
+  const [editMedia, setEditMedia] = useState<MediaAttachment[]>([]);
 
-  const providerWarning = unsupportedMediaWarning(config.provider, referenceMedia);
   const firstReferenceVideo = useMemo(() => referenceMedia.find((item) => item.kind === "video"), [referenceMedia]);
+  const providerMedia = useMemo(() => filterMediaForProvider(config.provider, referenceMedia), [config.provider, referenceMedia]);
+  const providerWarning = unsupportedMediaWarning(config.provider, providerMedia);
   const activeQuestion = interview?.questions[interview.currentIndex];
   const activeAnswer = interview ? interview.answers[interview.currentIndex] ?? "" : "";
 
@@ -287,8 +349,10 @@ export function CardGenerator() {
     void saveMediaToStore(MEDIA_STORE_KEY, referenceMedia);
   }, [referenceMedia]);
 
-  function updateConfig(patch: Partial<LlmConfig>) {
-    setConfig((current) => {
+  // wris 通道不需要用户 Key；其余 Provider 以 apiKey 是否填写为准
+  const hasCredential = config.provider === "wris" || Boolean(config.apiKey.trim());
+
+  function updateConfig(patch: Partial<LlmConfig>) {    setConfig((current) => {
       const next = {
         ...current,
         ...patch
@@ -325,10 +389,31 @@ export function CardGenerator() {
     try {
       const next = await filesToAttachments(files);
       setReferenceMedia((current) => [...current, ...next]);
-      setStatus("参考素材已加入。图片会随请求发送；视频只在 Gemini 下发送。");
+      setStatus("参考素材已加入。图片和文本会随请求发送；视频只在 Gemini 下发送。");
     } catch (uploadError) {
       setError(uploadError instanceof Error ? uploadError.message : "参考素材读取失败。");
     }
+  }
+
+  async function handleEditMediaUpload(files: FileList | null) {
+    if (!files?.length) {
+      return;
+    }
+
+    setEditError("");
+    try {
+      const next = (await filesToAttachments(files)).filter((item) => item.kind === "text");
+      if (next.length === 0) {
+        throw new Error("编辑素材只支持文本文件。");
+      }
+      setEditMedia((current) => [...current, ...next]);
+    } catch (uploadError) {
+      setEditError(uploadError instanceof Error ? uploadError.message : "文本文件读取失败。");
+    }
+  }
+
+  function removeEditMedia(id: string) {
+    setEditMedia((current) => current.filter((item) => item.id !== id));
   }
 
   async function handleAvatarUpload(files: FileList | null) {
@@ -374,7 +459,7 @@ export function CardGenerator() {
     const effectiveAnswers = overrides?.answers ?? answers;
     const effectiveMessages = overrides?.messages ?? messages;
 
-    if (!config.apiKey.trim()) {
+    if (!hasCredential) {
       const draft = makeLocalDraft({ kind: "character", mode, prompt, language, answers: effectiveAnswers });
       applyLlmResult(draft, "没有填写 API key，已先生成本地草稿。", "draft");
       return;
@@ -395,7 +480,7 @@ export function CardGenerator() {
       language,
       answers: effectiveAnswers,
       messages: effectiveMessages,
-      media: filterMediaForProvider(config.provider, referenceMedia),
+      media: providerMedia,
       currentCard: card
     };
 
@@ -662,6 +747,7 @@ export function CardGenerator() {
     setEditModalOpen(true);
     setEditInstruction("");
     setEditMessages([]);
+    setEditMedia([]);
     setEditStreamedText("");
     setEditThinking("");
     setEditSearchLogs([]);
@@ -696,7 +782,7 @@ export function CardGenerator() {
   }
 
   async function runEditLlmTurn() {
-    if (!editInstruction.trim() || !config.apiKey.trim()) {
+    if (!editInstruction.trim() || !hasCredential) {
       return;
     }
 
@@ -721,7 +807,7 @@ export function CardGenerator() {
       language,
       answers: "",
       messages: editMessagesWithInstruction,
-      media: [],
+      media: editMedia,
       currentCard: currentEditCard,
       skipInterview: true
     };
@@ -1190,6 +1276,59 @@ export function CardGenerator() {
               </select>
             </label>
 
+            {config.provider === "wris" ? (
+              <>
+              <div className="status-card">
+                {!wrisReady ? (
+                  <p className="status-line">{t.wrisChecking}</p>
+                ) : wrisUser ? (
+                  <>
+                    <p className="status-line">
+                      {t.wrisSignedIn.replace("{name}", wrisUser.name || wrisUser.login)}
+                    </p>
+                    <p className="status-line">{wrisQuotaText(wrisInfo, t)}</p>
+                  </>
+                ) : (
+                  <>
+                    <p className="status-line">{t.wrisLoginRequired}</p>
+                    <p className="status-line">
+                      <a
+                        className="button ghost"
+                        href={`${AUTH_ORIGIN}/?redirect_to=${encodeURIComponent(
+                          typeof window !== "undefined"
+                            ? window.location.origin + window.location.pathname
+                            : "https://daydreamgen.wris.me/"
+                        )}`}
+                      >
+                        {t.wrisLoginAction}
+                      </a>
+                    </p>
+                  </>
+                )}
+                <p className="hint">
+                  {wrisInfo?.configured === false ? t.wrisUnavailable : t.wrisHint}
+                </p>
+              </div>
+
+              <label className="field">
+                <span>Model</span>
+                <select
+                  value={WRIS_TIER_KEYS.includes(config.model as (typeof WRIS_TIER_KEYS)[number]) ? config.model : "high"}
+                  onChange={(event) => updateConfig({ model: event.target.value })}
+                >
+                  {(Array.isArray(wrisInfo?.tiers) && wrisInfo!.tiers!.length
+                    ? wrisInfo!.tiers!
+                    : [...WRIS_TIER_KEYS]
+                  ).map((tier) => (
+                    <option key={tier} value={tier}>
+                      {tier === "high" ? t.tierHigh : tier === "medium" ? t.tierMedium : t.tierLow}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              </>
+            ) : (
+              <>
             <label className="field">
               <span>Model</span>
               <input value={config.model} onChange={(event) => updateConfig({ model: event.target.value })} />
@@ -1246,6 +1385,8 @@ export function CardGenerator() {
                 onChange={(event) => updateConfig({ apiKey: event.target.value })}
               />
             </label>
+              </>
+            )}
 
             <label className="field">
               <span>{t.tavilyLabel}</span>
@@ -1339,7 +1480,7 @@ export function CardGenerator() {
 
             <label className="field drop-zone">
               <span>{t.referenceLabel}</span>
-              <input multiple accept="image/*,video/*" type="file" onChange={(event) => handleReferenceUpload(event.target.files)} />
+              <input multiple accept="image/*,video/*,.txt,.md,.markdown,.json,.yaml,.yml,.xml,.html,.css,.js,.ts,.tsx,.jsx,.csv,.log" type="file" onChange={(event) => handleReferenceUpload(event.target.files)} />
               <span className="hint">{t.referenceHint}</span>
             </label>
 
@@ -1350,8 +1491,10 @@ export function CardGenerator() {
                     <div className="media-thumb">
                       {item.kind === "image" ? (
                         <img src={item.dataUrl} alt={item.name} />
-                      ) : (
+                      ) : item.kind === "video" ? (
                         <video src={item.dataUrl} muted playsInline />
+                      ) : (
+                        <span className="media-file-icon" aria-hidden="true">TXT</span>
                       )}
                     </div>
                     <div>
@@ -1599,7 +1742,7 @@ export function CardGenerator() {
               <textarea className="json-editor" spellCheck={false} value={jsonText} onChange={(event) => handleJsonEdit(event.target.value)} />
             </label>
 
-            {hasGeneratedCard && config.apiKey.trim() && (
+            {hasGeneratedCard && hasCredential && (
               <button className="button ghost" type="button" onClick={openEditModal}>
                 {t.editWithAi}
               </button>
@@ -1656,7 +1799,7 @@ export function CardGenerator() {
               <button className="button amber" type="button" disabled={!avatarImage} onClick={downloadPng}>
                 {t.downloadPng}
               </button>
-              {config.apiKey.trim() && (
+              {hasCredential && (
                 <button className="button ghost" type="button" onClick={openEditModal}>
                   {t.editWithAi}
                 </button>
@@ -1806,6 +1949,39 @@ export function CardGenerator() {
               />
             </label>
 
+            <label className="field drop-zone">
+              <span>{t.editReferenceLabel}</span>
+              <input
+                multiple
+                accept=".txt,.md,.markdown,.json,.yaml,.yml,.xml,.html,.css,.js,.ts,.tsx,.jsx,.csv,.log"
+                type="file"
+                disabled={isEditing}
+                onChange={(event) => handleEditMediaUpload(event.target.files)}
+              />
+              <span className="hint">{t.editReferenceHint}</span>
+            </label>
+
+            {editMedia.length > 0 && (
+              <div className="media-list">
+                {editMedia.map((item) => (
+                  <div className="media-item" key={item.id}>
+                    <div className="media-thumb">
+                      <span className="media-file-icon" aria-hidden="true">TXT</span>
+                    </div>
+                    <div>
+                      <p className="media-title">{item.name}</p>
+                      <p className="media-meta">{item.kind} · {Math.round(item.size / 1024)}KB · {item.mimeType}</p>
+                    </div>
+                    <div className="inline-row">
+                      <button className="button ghost" type="button" disabled={isEditing} onClick={() => removeEditMedia(item.id)}>
+                        {t.remove}
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+
             <div className="inline-row">
               <button className="button primary" type="button" disabled={isEditing || !editInstruction.trim()} onClick={() => void runEditLlmTurn()}>
                 {isEditing ? t.editing : t.startEdit}
@@ -1870,7 +2046,24 @@ function filterMediaForProvider(provider: ProviderId, media: MediaAttachment[]):
     return media;
   }
 
-  return media.filter((item) => item.kind === "image");
+  return media.filter((item) => item.kind === "image" || item.kind === "text");
+}
+
+function wrisQuotaText(info: WrisQuotaInfo | null, t: AppStrings): string {
+  if (!info || info.configured === false) {
+    return t.wrisUnavailable;
+  }
+  const used = Number(info.used) || 0;
+  const limit = Number(info.limit) || 0;
+  const remaining = Number(info.remaining) || 0;
+  if (limit && remaining <= 0) {
+    return t.wrisExhausted.replace("{limit}", String(limit));
+  }
+  return t.wrisQuota
+    .replace("{used}", String(used))
+    .replace("{limit}", String(limit))
+    .replace("{remaining}", String(remaining))
+    .replace("{rpm}", String(info.rpm || 5));
 }
 
 async function convertImageToPngDataUrl(dataUrl: string): Promise<string> {

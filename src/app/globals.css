@@ -523,6 +523,18 @@ a {
   object-fit: cover;
 }
 
+.media-file-icon {
+  display: flex;
+  width: 100%;
+  height: 100%;
+  align-items: center;
+  justify-content: center;
+  color: var(--muted);
+  font-size: 0.62rem;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+}
+
 .crop-panel {
   display: grid;
   gap: 14px;
@@ -980,19 +992,20 @@ a {
   display: inline-flex;
   align-items: center;
   gap: 8px;
-  height: 32px;
-  padding: 0 12px;
+  height: 34px;
+  padding: 0 6px 0 5px;
   border: 1px solid var(--line);
   border-radius: 999px;
   background: var(--surface);
   color: var(--ink);
   font-size: 0.85rem;
   text-decoration: none;
-  max-width: 240px;
+  max-width: 260px;
 }
 
 .wris-badge-login {
   cursor: pointer;
+  padding: 0 14px;
   transition: background 150ms ease, border-color 150ms ease;
 }
 
@@ -1001,18 +1014,44 @@ a {
   border-color: var(--line-strong);
 }
 
-.wris-badge img {
-  width: 20px;
-  height: 20px;
-  border-radius: 50%;
-  object-fit: cover;
+/* 头像：图片 + 首字母回退层叠 */
+.wris-badge-avatar {
+  position: relative;
   flex: none;
+  width: 26px;
+  height: 26px;
+  border-radius: 50%;
+  overflow: hidden;
+  background: linear-gradient(135deg, #6b7280, #374151);
+}
+
+.wris-badge-avatar img {
+  position: relative;
+  z-index: 1;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.wris-badge-fb {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: #fff;
+  font-size: 0.8rem;
+  font-weight: 700;
+  line-height: 1;
 }
 
 .wris-badge-name {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  color: var(--ink);
+  font-weight: 500;
 }
 
 .wris-badge-user a {
@@ -1020,10 +1059,14 @@ a {
   font-size: 0.78rem;
   text-decoration: none;
   flex: none;
+  padding: 3px 8px;
+  border-radius: 999px;
+  transition: color 150ms ease, background 150ms ease;
 }
 
 .wris-badge-user a:hover {
   color: var(--ink);
+  background: var(--accent-soft);
 }
 
 .theme-toggle {

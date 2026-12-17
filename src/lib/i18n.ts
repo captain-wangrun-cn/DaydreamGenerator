@@ -29,6 +29,8 @@ export type AppStrings = {
   promptPlaceholder: string;
   referenceLabel: string;
   referenceHint: string;
+  editReferenceLabel: string;
+  editReferenceHint: string;
   videoFrameHint: string;
   captureFrame: string;
   remove: string;
@@ -105,6 +107,17 @@ export type AppStrings = {
   discardEdit: string;
   editAccepted: string;
   editDiscarded: string;
+  wrisChecking: string;
+  wrisSignedIn: string;
+  wrisLoginRequired: string;
+  wrisLoginAction: string;
+  wrisQuota: string;
+  wrisExhausted: string;
+  wrisUnavailable: string;
+  wrisHint: string;
+  tierHigh: string;
+  tierMedium: string;
+  tierLow: string;
 };
 
 export const languageOptions: LanguageOption[] = [
@@ -141,8 +154,10 @@ export const copy: Record<UiLanguage, AppStrings> = {
     useTools: "使用 tool call",
     promptLabel: "自由描述",
     promptPlaceholder: "例如：参考截图里是一个 X 帖子的暧昧吵架场景，我想让 AI 扮演发帖人，继续和我对话。",
-    referenceLabel: "参考素材：截图 / 图片 / 视频",
-    referenceHint: "参考素材用于让 LLM 理解场景和人物关系。图片 8MB，视频 24MB；视频仅 Gemini 会读取。",
+    referenceLabel: "参考素材：截图 / 图片 / 视频 / 文本文件",
+    referenceHint: "参考素材用于让 LLM 理解场景和人物关系。图片 8MB，视频 24MB，文本 512KB；视频仅 Gemini 会读取，文本文件会直接嵌入提示词。",
+    editReferenceLabel: "参考文本文件：可选",
+    editReferenceHint: "上传设定文档、角色资料或聊天记录等文本文件，编辑时一并交给 LLM 参考。",
     videoFrameHint: "如果参考视频里有适合的画面，也可以播放到某一帧并截为卡片头像。",
     captureFrame: "截取当前帧为头像",
     remove: "移除",
@@ -218,7 +233,18 @@ export const copy: Record<UiLanguage, AppStrings> = {
     acceptEdit: "接受修改",
     discardEdit: "放弃修改",
     editAccepted: "已应用 AI 编辑。",
-    editDiscarded: "已放弃本次编辑。"
+    editDiscarded: "已放弃本次编辑。",
+    wrisChecking: "正在检查登录状态…",
+    wrisSignedIn: "已登录 {name}，可免费使用 wris 账户通道。",
+    wrisLoginRequired: "wris 账户通道需要先登录 wris.me 账号。",
+    wrisLoginAction: "登录 wris 账号",
+    wrisQuota: "今日已用 {used}/{limit} 次，还剩 {remaining} 次；每分钟最多 {rpm} 次。",
+    wrisExhausted: "今日免费额度已用完（每天 {limit} 次），明天再来。",
+    wrisUnavailable: "免费通道尚未开放，敬请期待。",
+    wrisHint: "上游 Key 由 wris.me 服务端托管，登录即可免费使用，无需配置；模型按 高 / 中 / 低 三档选择，用量与配额见 auth.wris.me 账号页。",
+    tierHigh: "高（效果最好）",
+    tierMedium: "中（均衡）",
+    tierLow: "低（最快）"
   },
   "en-US": {
     steps: [
@@ -247,8 +273,10 @@ export const copy: Record<UiLanguage, AppStrings> = {
     useTools: "Use tool calls",
     promptLabel: "Freeform description",
     promptPlaceholder: "Example: the screenshot is a tense flirtatious argument. I want the AI to roleplay as the poster and continue with me.",
-    referenceLabel: "References: screenshots / images / videos",
-    referenceHint: "References help the LLM understand scene and relationships. Images 8MB, videos 24MB; videos are sent only with Gemini.",
+    referenceLabel: "References: screenshots / images / videos / text files",
+    referenceHint: "References help the LLM understand scene and relationships. Images 8MB, videos 24MB, text files 512KB; videos are sent only with Gemini, text files are embedded in the prompt.",
+    editReferenceLabel: "Reference text files: optional",
+    editReferenceHint: "Upload setting docs, character notes, or chat logs to give the LLM context while editing.",
     videoFrameHint: "If a video has a good frame, play to that moment and capture it as the card avatar.",
     captureFrame: "Capture current frame",
     remove: "Remove",
@@ -324,7 +352,18 @@ export const copy: Record<UiLanguage, AppStrings> = {
     acceptEdit: "Accept changes",
     discardEdit: "Discard changes",
     editAccepted: "AI edits applied.",
-    editDiscarded: "Edit discarded."
+    editDiscarded: "Edit discarded.",
+    wrisChecking: "Checking sign-in status…",
+    wrisSignedIn: "Signed in as {name}. The wris account channel is free to use.",
+    wrisLoginRequired: "The wris account channel requires signing in to wris.me.",
+    wrisLoginAction: "Sign in with wris",
+    wrisQuota: "Used {used}/{limit} today, {remaining} left; max {rpm} requests per minute.",
+    wrisExhausted: "Daily free quota used up ({limit}/day). Come back tomorrow.",
+    wrisUnavailable: "The free channel is not available yet.",
+    wrisHint: "The upstream key is hosted server-side by wris.me — sign in and use it for free, no setup needed. Pick a quality tier (High / Medium / Low); quota details are on your account page at auth.wris.me.",
+    tierHigh: "High (best quality)",
+    tierMedium: "Medium (balanced)",
+    tierLow: "Low (fastest)"
   },
   "ja-JP": {
     steps: [
@@ -353,8 +392,10 @@ export const copy: Record<UiLanguage, AppStrings> = {
     useTools: "tool call を使用",
     promptLabel: "自由記述",
     promptPlaceholder: "例：スクショは少し甘く緊張感のある口論です。AI には投稿者として続きを演じてほしい。",
-    referenceLabel: "参考素材：スクショ / 画像 / 動画",
-    referenceHint: "参考素材は場面や関係性の理解に使います。画像 8MB、動画 24MB。動画は Gemini のみ送信します。",
+    referenceLabel: "参考素材：スクショ / 画像 / 動画 / テキストファイル",
+    referenceHint: "参考素材は場面や関係性の理解に使います。画像 8MB、動画 24MB、テキスト 512KB。動画は Gemini のみ送信し、テキストファイルはプロンプトに埋め込みます。",
+    editReferenceLabel: "参考テキストファイル：任意",
+    editReferenceHint: "設定資料やキャラクター情報、チャットログなどのテキストファイルをアップロードすると、編集時に LLM へ渡します。",
     videoFrameHint: "参考動画に良い場面があれば、そのフレームをカード头像として切り出せます。",
     captureFrame: "現在フレームを头像にする",
     remove: "削除",
@@ -430,7 +471,18 @@ export const copy: Record<UiLanguage, AppStrings> = {
     acceptEdit: "変更を適用",
     discardEdit: "変更を破棄",
     editAccepted: "AI 編集を適用しました。",
-    editDiscarded: "編集を破棄しました。"
+    editDiscarded: "編集を破棄しました。",
+    wrisChecking: "ログイン状態を確認中…",
+    wrisSignedIn: "{name} としてログイン中。wris アカウントチャンネルを無料で使えます。",
+    wrisLoginRequired: "wris アカウントチャンネルには wris.me へのログインが必要です。",
+    wrisLoginAction: "wris アカウントでログイン",
+    wrisQuota: "本日 {used}/{limit} 回使用、残り {remaining} 回（毎分 {rpm} 回まで）。",
+    wrisExhausted: "本日の無料枠を使い切りました（1日 {limit} 回）。また明日。",
+    wrisUnavailable: "無料チャンネルはまだ開放されていません。",
+    wrisHint: "上流キーは wris.me のサーバー側で管理。ログインするだけで無料で使えます（設定不要）。モデルは 高 / 中 / 低 の 3 段階から選択。詳細は auth.wris.me のアカウントページへ。",
+    tierHigh: "高（最高品質）",
+    tierMedium: "中（バランス）",
+    tierLow: "低（最速）"
   }
 };
 

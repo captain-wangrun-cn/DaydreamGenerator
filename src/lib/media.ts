@@ -1,7 +1,9 @@
-import type { MediaAttachment } from "@/lib/llm/types";
+import type { MediaAttachment, MediaKind } from "@/lib/llm/types";
 
 export const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
 export const MAX_VIDEO_BYTES = 24 * 1024 * 1024;
+export const MAX_TEXT_BYTES = 512 * 1024;
+export const MAX_TEXT_CHARS = 12000;
 export const SHARE_MAX_BYTES = 16 * 1024 * 1024;
 
 export function dataUrlToBase64(dataUrl: string): string {
@@ -28,7 +30,7 @@ export async function filesToAttachments(files: FileList | File[]): Promise<Medi
   const attachments: MediaAttachment[] = [];
 
   for (const file of list) {
-    const kind = file.type.startsWith("video/") ? "video" : file.type.startsWith("image/") ? "image" : null;
+    const kind = detectMediaKind(file.type, file.name);
     if (!kind) {
       continue;
     }
@@ -41,10 +43,14 @@ export async function filesToAttachments(files: FileList | File[]): Promise<Medi
       throw new Error(`${file.name} 超过 ${MAX_VIDEO_BYTES / 1024 / 1024}MB 视频限制。`);
     }
 
+    if (kind === "text" && file.size > MAX_TEXT_BYTES) {
+      throw new Error(`${file.name} 超过 ${MAX_TEXT_BYTES / 1024}KB 文本限制。`);
+    }
+
     attachments.push({
       id: crypto.randomUUID(),
       name: file.name,
-      mimeType: file.type || (kind === "image" ? "image/png" : "video/mp4"),
+      mimeType: file.type || defaultMimeForKind(kind),
       kind,
       dataUrl: await fileToDataUrl(file),
       size: file.size
@@ -52,6 +58,39 @@ export async function filesToAttachments(files: FileList | File[]): Promise<Medi
   }
 
   return attachments;
+}
+
+export function detectMediaKind(mimeType: string, fileName = ""): MediaKind | null {
+  if (mimeType.startsWith("image/")) {
+    return "image";
+  }
+  if (mimeType.startsWith("video/")) {
+    return "video";
+  }
+  if (mimeType.startsWith("text/") || mimeType === "application/json" || mimeType === "application/xml") {
+    return "text";
+  }
+  return TEXT_EXTENSIONS.test(fileName) ? "text" : null;
+}
+
+const TEXT_EXTENSIONS = /\.(txt|md|markdown|json|ya?ml|xml|html?|css|js|ts|tsx|jsx|csv|log)$/i;
+
+function defaultMimeForKind(kind: MediaKind): string {
+  if (kind === "image") return "image/png";
+  if (kind === "video") return "video/mp4";
+  return "text/plain";
+}
+
+export function dataUrlToText(dataUrl: string): string {
+  const comma = dataUrl.indexOf(",");
+  const payload = comma === -1 ? dataUrl : dataUrl.slice(comma + 1);
+  const isBase64 = /;base64,/i.test(dataUrl);
+
+  try {
+    return isBase64 ? Buffer.from(payload, "base64").toString("utf8") : decodeURIComponent(payload);
+  } catch {
+    return "";
+  }
 }
 
 const MEDIA_DB_NAME = "daydream-generator-media";
@@ -103,7 +142,7 @@ export async function loadMediaFromStore(key: string): Promise<MediaAttachment[]
       && typeof (item as MediaAttachment).id === "string"
       && typeof (item as MediaAttachment).name === "string"
       && typeof (item as MediaAttachment).mimeType === "string"
-      && ((item as MediaAttachment).kind === "image" || (item as MediaAttachment).kind === "video")
+      && ((item as MediaAttachment).kind === "image" || (item as MediaAttachment).kind === "video" || (item as MediaAttachment).kind === "text")
       && typeof (item as MediaAttachment).dataUrl === "string"
       && typeof (item as MediaAttachment).size === "number"
     );

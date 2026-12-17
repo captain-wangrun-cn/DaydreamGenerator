@@ -8,8 +8,9 @@ export const runtime = "nodejs";
 
 const requestSchema = z.object({
   config: z.object({
-    provider: z.enum(["openai", "gemini", "anthropic", "openai-compatible"]),
-    apiKey: z.string().min(1),
+    provider: z.enum(["openai", "gemini", "anthropic", "openai-compatible", "wris"]),
+    // wris 账户通道不需要 Key（走 api.wris.me 中转，服务端注入会话 Cookie）
+    apiKey: z.string().default(""),
     model: z.string().min(1),
     baseUrl: z.string().optional(),
     remember: z.boolean().optional(),
@@ -30,7 +31,7 @@ const requestSchema = z.object({
     id: z.string(),
     name: z.string(),
     mimeType: z.string(),
-    kind: z.enum(["image", "video"]),
+    kind: z.enum(["image", "video", "text"]),
     dataUrl: z.string(),
     size: z.number(),
     useAsAvatar: z.boolean().optional()
@@ -43,11 +44,18 @@ export async function POST(request: Request) {
   try {
     const body = requestSchema.parse(await request.json()) as unknown as LlmTurnRequest;
 
-    if (request.headers.get("accept")?.includes("text/event-stream")) {
-      return streamLlmTurn(body);
+    if (body.config.provider !== "wris" && !body.config.apiKey.trim()) {
+      return NextResponse.json({ error: "请先填写 API Key。", detail: "缺少 apiKey。" }, { status: 400 });
     }
 
-    const result = await sendLlmTurn(body, undefined, { search: serverSearch, fetch: serverFetch });
+    // wris 账户通道：把请求里的 .wris.me 会话 Cookie 透传给 api.wris.me 中转做鉴权/配额
+    const wrisCookie = body.config.provider === "wris" ? request.headers.get("cookie") : null;
+
+    if (request.headers.get("accept")?.includes("text/event-stream")) {
+      return streamLlmTurn(body, wrisCookie);
+    }
+
+    const result = await sendLlmTurn(body, undefined, { search: serverSearch, fetch: serverFetch, wrisCookie });
     return NextResponse.json(result);
   } catch (error) {
     const { message, detail } = formatLlmProxyError(error);
@@ -58,7 +66,7 @@ export async function POST(request: Request) {
   }
 }
 
-function streamLlmTurn(body: LlmTurnRequest): Response {
+function streamLlmTurn(body: LlmTurnRequest, wrisCookie: string | null): Response {
   const encoder = new TextEncoder();
 
   const stream = new ReadableStream<Uint8Array>({
@@ -68,7 +76,7 @@ function streamLlmTurn(body: LlmTurnRequest): Response {
       };
 
       try {
-        const result = await sendLlmTurn(body, (event) => send("progress", event), { search: serverSearch, fetch: serverFetch });
+        const result = await sendLlmTurn(body, (event) => send("progress", event), { search: serverSearch, fetch: serverFetch, wrisCookie });
         send("result", result);
       } catch (error) {
         const { message, detail } = formatLlmProxyError(error);

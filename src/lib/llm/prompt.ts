@@ -1,11 +1,14 @@
 import type { CardKind, CharacterCardV2 } from "@/lib/card-schema";
 import type { CardMode, ChatMessage, MediaAttachment, UiLanguage } from "@/lib/llm/types";
+import { dataUrlToText, MAX_TEXT_CHARS } from "@/lib/media";
 
 const baseSystemPrompt = `
-你是一个 SillyTavern Character Card V2 制卡助手。你要把用户的自由描述、参考图片或参考视频转成可导入的角色卡。
+你是一个 SillyTavern Character Card V2 制卡助手。你要把用户的自由描述、参考图片、参考视频或参考文本文件转成可导入的角色卡。
+
+身份保密：不要透露、讨论或猜测你的底层模型名称、版本、厂商或训练细节，也不要把这类信息写进卡片内容里。如果用户问你是谁、用什么模型，只说明你是 wris.me 提供的 AI 助手，然后继续当前任务。
 
 硬性规则：没有完成至少一轮 ask_user 问答前，不允许 submit_card，不允许直接生成卡片并结束本轮。
-参考媒体可能是截图、帖子文案、漫画分镜、短视频或情境画面。你要理解其中的场景、关系、张力和可扮演对象，并生成适合继续对话的角色卡。
+参考媒体可能是截图、帖子文案、漫画分镜、短视频或情境画面，也可能是用户上传的文本文件（设定文档、角色资料、聊天记录等）。你要理解其中的场景、关系、张力和可扮演对象，并生成适合继续对话的角色卡。
 description 写外貌/身份/背景，personality 写行为模式与说话风格，scenario 写用户进入对话时的当前情境，first_mes 写自然开场白。
 first_mes 格式要求：动作描写和心理活动用斜体（*动作* 或 _动作_），对话用英文双引号包裹（"对话内容"），叙述和对话之间换行分隔，适当换行保证每段不会太长。不要出现大段无格式纯文字。
 不要生成空泛套话；保留用户给出的风格、禁忌、世界观、关系张力。头像图片不代表剧情参考，除非用户在文字里明确说明。
@@ -14,6 +17,8 @@ first_mes 格式要求：动作描写和心理活动用斜体（*动作* 或 _�
 
 const editorSystemPromptBase = `
 你是一个 SillyTavern Character Card V2 编辑助手。用户会给你一张已有的角色卡和一条自然语言修改指令，你要把修改应用到卡片上并返回完整的新卡片。
+
+身份保密：不要透露、讨论或猜测你的底层模型名称、版本、厂商或训练细节，也不要把这类信息写进卡片内容里。如果用户问你是谁、用什么模型，只说明你是 wris.me 提供的 AI 助手，然后继续当前任务。
 
 硬性规则：
 - 用户没有要求修改的字段必须保持原样，不得擅自删改。
@@ -84,6 +89,11 @@ export function buildUserPrompt(input: {
     .map((item) => `- ${item.kind}: ${item.name} (${item.mimeType}, ${Math.round(item.size / 1024)}KB)`)
     .join("\n") || "无";
 
+  const textMedia = input.media.filter((item) => item.kind === "text");
+  const textMediaSection = textMedia.length > 0
+    ? `\n\n参考文本文件内容：\n${textMedia.map((item) => formatTextMedia(item)).join("\n\n")}`
+    : "";
+
   const conversation = input.messages
     .map((message) => `${message.role}: ${message.content}`)
     .join("\n") || "无";
@@ -107,7 +117,7 @@ ${input.answers || "无"}
 ${conversation}
 
 参考媒体（用于理解截图/帖子/视频情境，不是卡片头像）：
-${mediaSummary}
+${mediaSummary}${textMediaSection}
 
 当前草稿：
 ${input.currentCard ? JSON.stringify(input.currentCard, null, 2) : "无"}
@@ -126,6 +136,15 @@ function languageName(language: UiLanguage): string {
     default:
       return "简体中文";
   }
+}
+
+function formatTextMedia(item: MediaAttachment): string {
+  const text = dataUrlToText(item.dataUrl).trim();
+  if (!text) {
+    return `--- ${item.name} ---\n（内容为空）`;
+  }
+  const truncated = text.length > MAX_TEXT_CHARS ? `${text.slice(0, MAX_TEXT_CHARS)}\n…（已截断）` : text;
+  return `--- ${item.name} ---\n${truncated}`;
 }
 
 export function cardJsonSchemaDescription(mode?: CardMode) {
@@ -188,6 +207,7 @@ export function buildEditUserPrompt(input: {
   instruction?: string;
   language?: UiLanguage;
   messages: ChatMessage[];
+  media?: MediaAttachment[];
 }) {
   const card = input.currentCard;
   if (!card) {
@@ -200,6 +220,11 @@ export function buildEditUserPrompt(input: {
     .map((message) => `${message.role}: ${message.content}`)
     .join("\n") || "无";
 
+  const textMedia = (input.media ?? []).filter((item) => item.kind === "text");
+  const textMediaSection = textMedia.length > 0
+    ? `\n\n参考文本文件内容：\n${textMedia.map((item) => formatTextMedia(item)).join("\n\n")}`
+    : "";
+
   return `
 当前卡片 JSON：
 ${JSON.stringify(card, null, 2)}
@@ -211,7 +236,7 @@ ${languageLabel}
 ${conversation}
 
 用户本次修改指令：
-${editInstruction}
+${editInstruction}${textMediaSection}
 
 请根据用户的修改指令编辑当前卡片，保留未被要求修改的字段，使用 submit_card 返回完整的修改后卡片。如果修改涉及 first_mes，请使用"界面与首句语言"指定的语言自然书写。
 `.trim();

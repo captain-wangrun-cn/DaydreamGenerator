@@ -1,6 +1,6 @@
 import type { CharacterCardV2, CardKind } from "@/lib/card-schema";
 
-export type ProviderId = "openai" | "gemini" | "anthropic" | "openai-compatible";
+export type ProviderId = "openai" | "gemini" | "anthropic" | "openai-compatible" | "wris";
 export type UiLanguage = "zh-CN" | "en-US" | "ja-JP";
 export type CardMode = "normal" | "story";
 
@@ -15,11 +15,13 @@ export type LlmConfig = {
   tavilyKey?: string;
 };
 
+export type MediaKind = "image" | "video" | "text";
+
 export type MediaAttachment = {
   id: string;
   name: string;
   mimeType: string;
-  kind: "image" | "video";
+  kind: MediaKind;
   dataUrl: string;
   size: number;
 };

@@ -141,3 +141,45 @@ describe("AI edit mode", () => {
     expect(systemMessage).not.toContain("至少一轮 ask_user");
   });
 });
+
+describe("wris account channel", () => {
+  const wrisRequest: LlmTurnRequest = {
+    ...baseRequest,
+    config: { provider: "wris", apiKey: "", model: "high" }
+  };
+
+  it("builds an OpenAI-compatible payload pointed at the wris relay without any API key", () => {
+    const payload = buildProviderPayload(wrisRequest);
+    expect(payload.url).toBe("https://api.wris.me/ai/v1/chat/completions");
+
+    const headers = payload.init.headers as Record<string, string>;
+    expect(headers["Authorization"]).toBeUndefined();
+    expect(headers["cookie"]).toBeUndefined();
+
+    const body = JSON.parse(payload.init.body as string);
+    expect(body.model).toBe("high");
+    expect(body.messages[0].role).toBe("system");
+  });
+
+  it("injects the wris session cookie when proxying through the backend", () => {
+    const payload = buildProviderPayload(wrisRequest, { wrisCookie: "wris_session=abc" });
+    const headers = payload.init.headers as Record<string, string>;
+    expect(headers["cookie"]).toBe("wris_session=abc");
+    // Node 端没有 window，不设置 credentials；浏览器端由 buildWrisPayload 加上 include
+    expect(payload.init.credentials).toBeUndefined();
+  });
+
+  it("edit mode (skipInterview) keeps the same relay endpoint and injects the cookie", () => {
+    const payload = buildProviderPayload({
+      ...wrisRequest,
+      prompt: "把性格改成更冷酷",
+      currentCard: normalizeCard({ name: "星港店主", description: "会在凌晨开门的旧星港店主。" }, "character"),
+      skipInterview: true
+    }, { wrisCookie: "wris_session=abc" });
+
+    expect(payload.url).toBe("https://api.wris.me/ai/v1/chat/completions");
+    const body = JSON.parse(payload.init.body as string);
+    expect(String(body.messages[0].content)).toContain("编辑");
+    expect(JSON.stringify(body)).not.toContain("wris_session");
+  });
+});

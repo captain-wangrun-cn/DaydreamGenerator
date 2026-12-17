@@ -8,6 +8,16 @@ import type { LlmProgressListener, LlmTurnOrSearchResult, LlmTurnRequest, LlmTur
 type WebSearchExecutor = (query: string, clientKey?: string) => Promise<WebSearchResultItem[]>;
 type WebFetchExecutor = (url: string) => Promise<string>;
 
+// wris 账户通道：api.wris.me 上的 OpenAI 兼容中转，上游 Key 在服务端，
+// 浏览器直连时带 .wris.me 会话 Cookie（credentials: "include"）；
+// 走后端代理时由 /api/llm 把请求里的 Cookie 注入 headers（见 wrisCookie）。
+const WRIS_AI_RELAY = process.env.NEXT_PUBLIC_WRIS_AI_RELAY || "https://api.wris.me";
+
+export type ProviderCallContext = {
+  /** 服务端转发时携带的 wris 会话 Cookie（浏览器直连不需要，用 credentials） */
+  wrisCookie?: string | null;
+};
+
 export class LlmRequestError extends Error {
   readonly detail: string;
   readonly status?: number;
@@ -20,9 +30,9 @@ export class LlmRequestError extends Error {
   }
 }
 
-export function buildProviderPayload(request: LlmTurnRequest): ProviderPayload {
+export function buildProviderPayload(request: LlmTurnRequest, ctx?: ProviderCallContext): ProviderPayload {
   if (request.skipInterview) {
-    return buildEditProviderPayload(request);
+    return buildEditProviderPayload(request, ctx);
   }
   switch (request.config.provider) {
     case "openai":
@@ -33,6 +43,8 @@ export function buildProviderPayload(request: LlmTurnRequest): ProviderPayload {
       return buildAnthropicPayload(request);
     case "gemini":
       return buildGeminiPayload(request);
+    case "wris":
+      return buildWrisPayload(request, false, ctx);
     default:
       throw new Error("Unsupported provider.");
   }
@@ -41,15 +53,16 @@ export function buildProviderPayload(request: LlmTurnRequest): ProviderPayload {
 export async function sendLlmTurn(
   request: LlmTurnRequest,
   onProgress?: LlmProgressListener,
-  options: { search?: WebSearchExecutor; fetch?: WebFetchExecutor } = {}
+  options: { search?: WebSearchExecutor; fetch?: WebFetchExecutor; wrisCookie?: string | null } = {}
 ): Promise<LlmTurnResult> {
   const maxSearchRounds = 3;
   const searches: string[] = [];
   const search = options.search ?? executeWebSearch;
   const fetchPage = options.fetch ?? executeWebFetch;
+  const ctx = { wrisCookie: options.wrisCookie };
 
   for (let round = 0; round <= maxSearchRounds; round++) {
-    const payload = buildProviderPayload(request);
+    const payload = buildProviderPayload(request, ctx);
     await onProgress?.({ type: "provider_connecting", round });
     let fetched: { response: Response; json: unknown; responseText: string };
     try {
@@ -330,7 +343,7 @@ function hasCompletedInterview(request: LlmTurnRequest): boolean {
   ));
 }
 
-function buildEditProviderPayload(request: LlmTurnRequest): ProviderPayload {
+function buildEditProviderPayload(request: LlmTurnRequest, ctx?: ProviderCallContext): ProviderPayload {
   switch (request.config.provider) {
     case "openai":
       return buildEditOpenAiPayload(request, "https://api.openai.com/v1");
@@ -340,18 +353,43 @@ function buildEditProviderPayload(request: LlmTurnRequest): ProviderPayload {
       return buildEditAnthropicPayload(request);
     case "gemini":
       return buildEditGeminiPayload(request);
+    case "wris":
+      return buildWrisPayload(request, true, ctx);
     default:
       throw new Error("Unsupported provider.");
   }
 }
 
-function buildEditOpenAiPayload(request: LlmTurnRequest, defaultBaseUrl?: string): ProviderPayload {
-  const baseUrl = normalizeBaseUrl(request.config.baseUrl || defaultBaseUrl);
-  if (!baseUrl) {
-    throw new Error("OpenAI-compatible providers need a base URL.");
+// wris 账户通道：OpenAI 兼容格式打到 api.wris.me 中转。
+// request.config.apiKey 不携带真实 Key；浏览器直连靠 credentials 带 Cookie，
+// 服务端代理靠 ctx.wrisCookie 注入（Node fetch 不会自动带 Cookie）。
+function buildWrisPayload(request: LlmTurnRequest, edit: boolean, ctx?: ProviderCallContext): ProviderPayload {
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json"
+  };
+  if (ctx?.wrisCookie) {
+    headers["cookie"] = ctx.wrisCookie;
   }
 
-  const prompt = buildEditUserPrompt(request);
+  const init: RequestInit = {
+    method: "POST",
+    headers,
+    body: JSON.stringify(buildOpenAiCompatibleBody(request, edit))
+  };
+  if (typeof window !== "undefined") {
+    init.credentials = "include";
+  }
+
+  return {
+    url: `${WRIS_AI_RELAY}/ai/v1/chat/completions`,
+    init,
+    parser: parseOpenAiResponse
+  };
+}
+
+// OpenAI 兼容 chat/completions 请求体（官方 OpenAI / 自建兼容服务 / wris 中转共用）
+function buildOpenAiCompatibleBody(request: LlmTurnRequest, edit: boolean): Record<string, unknown> {
+  const prompt = edit ? buildEditUserPrompt(request) : buildUserPrompt(request);
   const content: unknown[] = [
     {
       type: "text",
@@ -359,12 +397,25 @@ function buildEditOpenAiPayload(request: LlmTurnRequest, defaultBaseUrl?: string
     }
   ];
 
+  if (!edit) {
+    content.push(...request.media
+      .filter((item) => item.kind === "image")
+      .map((item) => ({
+        type: "image_url",
+        image_url: {
+          url: item.dataUrl
+        }
+      })));
+  }
+
   const body: Record<string, unknown> = {
     model: request.config.model,
     messages: [
       {
         role: "system",
-        content: `${editorSystemPrompt()}\n\n${editorFallbackJsonInstruction}`
+        content: edit
+          ? `${editorSystemPrompt()}\n\n${editorFallbackJsonInstruction}`
+          : `${generatorSystemPrompt(request.mode)}\n\n${fallbackJsonInstruction}`
       },
       {
         role: "user",
@@ -375,10 +426,19 @@ function buildEditOpenAiPayload(request: LlmTurnRequest, defaultBaseUrl?: string
   };
 
   if (request.config.useTools !== false) {
-    body.tools = openAiEditorTools();
+    body.tools = edit ? openAiEditorTools() : openAiTools(request.mode);
     body.tool_choice = "auto";
   } else {
     body.response_format = { type: "json_object" };
+  }
+
+  return body;
+}
+
+function buildEditOpenAiPayload(request: LlmTurnRequest, defaultBaseUrl?: string): ProviderPayload {
+  const baseUrl = normalizeBaseUrl(request.config.baseUrl || defaultBaseUrl);
+  if (!baseUrl) {
+    throw new Error("OpenAI-compatible providers need a base URL.");
   }
 
   return {
@@ -389,7 +449,7 @@ function buildEditOpenAiPayload(request: LlmTurnRequest, defaultBaseUrl?: string
         Authorization: `Bearer ${request.config.apiKey}`,
         "Content-Type": "application/json"
       },
-      body: JSON.stringify(body)
+      body: JSON.stringify(buildOpenAiCompatibleBody(request, true))
     },
     parser: parseOpenAiResponse
   };
@@ -488,44 +548,6 @@ function buildOpenAiPayload(request: LlmTurnRequest, defaultBaseUrl?: string): P
     throw new Error("OpenAI-compatible providers need a base URL.");
   }
 
-  const prompt = buildUserPrompt(request);
-  const content: unknown[] = [
-    {
-      type: "text",
-      text: prompt
-    },
-    ...request.media
-      .filter((item) => item.kind === "image")
-      .map((item) => ({
-        type: "image_url",
-        image_url: {
-          url: item.dataUrl
-        }
-      }))
-  ];
-
-  const body: Record<string, unknown> = {
-    model: request.config.model,
-    messages: [
-      {
-        role: "system",
-        content: `${generatorSystemPrompt(request.mode)}\n\n${fallbackJsonInstruction}`
-      },
-      {
-        role: "user",
-        content
-      }
-    ],
-    temperature: 0.8
-  };
-
-  if (request.config.useTools !== false) {
-    body.tools = openAiTools(request.mode);
-    body.tool_choice = "auto";
-  } else {
-    body.response_format = { type: "json_object" };
-  }
-
   return {
     url: `${baseUrl}/chat/completions`,
     init: {
@@ -534,7 +556,7 @@ function buildOpenAiPayload(request: LlmTurnRequest, defaultBaseUrl?: string): P
         Authorization: `Bearer ${request.config.apiKey}`,
         "Content-Type": "application/json"
       },
-      body: JSON.stringify(body)
+      body: JSON.stringify(buildOpenAiCompatibleBody(request, false))
     },
     parser: parseOpenAiResponse
   };

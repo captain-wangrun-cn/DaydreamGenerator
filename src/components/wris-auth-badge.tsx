@@ -37,12 +37,19 @@ export function WrisAuthBadge() {
     );
   }
 
+  const initial = (user.name || user.login || "?").trim().charAt(0).toUpperCase() || "?";
+
   return (
     <span className="wris-badge wris-badge-user" title={user.sub}>
-      {user.avatar ? (
-        // eslint-disable-next-line @next/next/no-img-element
-        <img src={user.avatar} alt="" referrerPolicy="no-referrer" />
-      ) : null}
+      <span className="wris-badge-avatar">
+        {user.avatar ? (
+          // eslint-disable-next-line @next/next/no-img-element
+          <img src={user.avatar} alt="" referrerPolicy="no-referrer" data-fallback={initial} />
+        ) : (
+          <span className="wris-badge-fb">{initial}</span>
+        )}
+        <span className="wris-badge-fb">{initial}</span>
+      </span>
       <span className="wris-badge-name">{user.name || user.login}</span>
       <a href={`${AUTH_ORIGIN}/api/logout?redirect_to=${backTo}`}>
         {zh ? "退出" : "Out"}
