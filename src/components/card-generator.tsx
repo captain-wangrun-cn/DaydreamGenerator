@@ -486,13 +486,20 @@ export function CardGenerator() {
 
     startTransition(async () => {
       let directFailure: LlmErrorInfo | null = null;
+      let checkpointMessages: ChatMessage[] | null = null;
+      const trackProgress = (event: LlmProgressEvent) => {
+        if (event.type === "search_progress") {
+          checkpointMessages = event.messages;
+        }
+        handleLlmProgress(event);
+      };
 
       try {
         let result: LlmTurnResult;
 
         if (config.directPreferred) {
           try {
-            result = await sendLlmTurn(request, handleLlmProgress);
+            result = await sendLlmTurn(request, trackProgress);
             applyLlmResult(result, result.action === "ask_user" ? "已连接 LLM，正在确认关键设定。" : "已连接 LLM，卡片草稿生成完成。", "llm");
             return;
           } catch (directError) {
@@ -501,7 +508,8 @@ export function CardGenerator() {
           }
         }
 
-        const proxiedResult = await sendProxiedLlmTurn(request, handleLlmProgress);
+        const proxyRequest = checkpointMessages ? { ...request, messages: checkpointMessages } : request;
+        const proxiedResult = await sendProxiedLlmTurn(proxyRequest, trackProgress);
         applyLlmResult(proxiedResult, proxiedResult.action === "ask_user" ? "代理已连接 LLM，正在确认关键设定。" : "代理已完成生成，卡片已更新。", "llm");
       } catch (llmError) {
         const failure = formatLlmErrorInfo(llmError);
@@ -813,17 +821,26 @@ export function CardGenerator() {
     };
 
     startTransition(async () => {
+      let checkpointMessages: ChatMessage[] | null = null;
+      const trackEditProgress = (event: LlmProgressEvent) => {
+        if (event.type === "search_progress") {
+          checkpointMessages = event.messages;
+        }
+        handleEditProgress(event);
+      };
+
       try {
         let result: LlmTurnResult;
 
         if (config.directPreferred) {
           try {
-            result = await sendLlmTurn(request, handleEditProgress);
+            result = await sendLlmTurn(request, trackEditProgress);
           } catch {
-            result = await sendProxiedLlmTurn(request, handleEditProgress);
+            const proxyRequest = checkpointMessages ? { ...request, messages: checkpointMessages } : request;
+            result = await sendProxiedLlmTurn(proxyRequest, trackEditProgress);
           }
         } else {
-          result = await sendProxiedLlmTurn(request, handleEditProgress);
+          result = await sendProxiedLlmTurn(request, trackEditProgress);
         }
 
         if (result.action === "submit_card") {

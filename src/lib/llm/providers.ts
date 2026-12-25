@@ -1,6 +1,6 @@
 import { normalizeCard, type CardKind } from "@/lib/card-schema";
 import { dataUrlToBase64 } from "@/lib/media";
-import { buildUserPrompt, buildEditUserPrompt, editorFallbackJsonInstruction, editorSystemPrompt, fallbackJsonInstruction, generatorSystemPrompt } from "@/lib/llm/prompt";
+import { buildUserPrompt, buildEditUserPrompt, editorSystemPrompt, generatorSystemPrompt, getEditorFallbackJsonInstruction, getFallbackJsonInstruction } from "@/lib/llm/prompt";
 import { anthropicTools, anthropicEditorTools, geminiTools, geminiEditorTools, openAiTools, openAiEditorTools } from "@/lib/llm/tools";
 import { parseFallbackJson, parseLooseJson, parseToolResult } from "@/lib/llm/parse";
 import type { LlmProgressListener, LlmTurnOrSearchResult, LlmTurnRequest, LlmTurnResult, MediaAttachment, ProviderPayload, WebSearchResultItem } from "@/lib/llm/types";
@@ -16,6 +16,10 @@ const WRIS_AI_RELAY = process.env.NEXT_PUBLIC_WRIS_AI_RELAY || "https://api.wris
 export type ProviderCallContext = {
   /** 服务端转发时携带的 wris 会话 Cookie（浏览器直连不需要，用 credentials） */
   wrisCookie?: string | null;
+  /** 禁用全部搜索和网页抓取工具（如已达最大轮数） */
+  disableSearch?: boolean;
+  /** 仅禁用 web_search 工具（如未配置 Tavily API Key） */
+  disableWebSearch?: boolean;
 };
 
 export class LlmRequestError extends Error {
@@ -36,13 +40,13 @@ export function buildProviderPayload(request: LlmTurnRequest, ctx?: ProviderCall
   }
   switch (request.config.provider) {
     case "openai":
-      return buildOpenAiPayload(request, "https://api.openai.com/v1");
+      return buildOpenAiPayload(request, "https://api.openai.com/v1", ctx);
     case "openai-compatible":
-      return buildOpenAiPayload(request, request.config.baseUrl);
+      return buildOpenAiPayload(request, request.config.baseUrl, ctx);
     case "anthropic":
-      return buildAnthropicPayload(request);
+      return buildAnthropicPayload(request, ctx);
     case "gemini":
-      return buildGeminiPayload(request);
+      return buildGeminiPayload(request, ctx);
     case "wris":
       return buildWrisPayload(request, false, ctx);
     default:
@@ -53,16 +57,27 @@ export function buildProviderPayload(request: LlmTurnRequest, ctx?: ProviderCall
 export async function sendLlmTurn(
   request: LlmTurnRequest,
   onProgress?: LlmProgressListener,
-  options: { search?: WebSearchExecutor; fetch?: WebFetchExecutor; wrisCookie?: string | null } = {}
+  options: {
+    search?: WebSearchExecutor;
+    fetch?: WebFetchExecutor;
+    wrisCookie?: string | null;
+    disableWebSearch?: boolean;
+    maxSearchRounds?: number;
+  } = {}
 ): Promise<LlmTurnResult> {
-  const maxSearchRounds = 3;
+  const maxSearchRounds = options.maxSearchRounds ?? 5;
   const searches: string[] = [];
   const search = options.search ?? executeWebSearch;
   const fetchPage = options.fetch ?? executeWebFetch;
-  const ctx = { wrisCookie: options.wrisCookie };
+  let webSearchUnavailable = Boolean(options.disableWebSearch);
 
   for (let round = 0; round <= maxSearchRounds; round++) {
-    const payload = buildProviderPayload(request, ctx);
+    const isFinalRound = round === maxSearchRounds;
+    const payload = buildProviderPayload(request, {
+      wrisCookie: options.wrisCookie,
+      disableSearch: isFinalRound,
+      disableWebSearch: isFinalRound || webSearchUnavailable
+    });
     await onProgress?.({ type: "provider_connecting", round });
     let fetched: { response: Response; json: unknown; responseText: string };
     try {
@@ -121,35 +136,53 @@ export async function sendLlmTurn(
       return result;
     }
 
-    if (round === maxSearchRounds) {
+    if (isFinalRound) {
       throw new Error("LLM exceeded maximum search rounds.");
     }
+
+    const remainingRounds = maxSearchRounds - round - 1;
+    const continuationHint = buildSearchContinuationHint(remainingRounds, Boolean(request.skipInterview));
 
     if (result.action === "web_search") {
       searches.push(result.query);
       await onProgress?.({ type: "web_search", round, query: result.query });
-      const searchResults = await search(result.query, request.config.tavilyKey);
-      const searchSummary = formatSearchResults(searchResults);
+      let searchSummary: string;
+      try {
+        const searchResults = await search(result.query, request.config.tavilyKey);
+        searchSummary = formatSearchResults(searchResults);
+      } catch (searchError) {
+        const reason = searchError instanceof Error ? searchError.message : "Search failed";
+        if (/tavily|api key|未配置/i.test(reason)) {
+          webSearchUnavailable = true;
+        }
+        searchSummary = `搜索未能执行（${reason}）。请不要重复调用 web_search，直接基于已有信息继续。`;
+      }
 
       request = {
         ...request,
         messages: [
           ...request.messages,
           { role: "assistant", content: `[web_search: ${result.query}]` },
-          { role: "user", content: `搜索结果：\n${searchSummary}\n\n请根据以上搜索结果继续生成角色卡，或提出更多问题。` }
+          { role: "user", content: `搜索结果：\n${searchSummary}\n\n${continuationHint}` }
         ]
       };
     } else {
       searches.push(`[fetch] ${result.url}`);
       await onProgress?.({ type: "web_fetch", round, url: result.url });
-      const fetchContent = await fetchPage(result.url);
+      let fetchContent: string;
+      try {
+        fetchContent = await fetchPage(result.url);
+      } catch (fetchError) {
+        const reason = fetchError instanceof Error ? fetchError.message : "Fetch failed";
+        fetchContent = `网页抓取失败（${reason}）。`;
+      }
 
       request = {
         ...request,
         messages: [
           ...request.messages,
           { role: "assistant", content: `[web_fetch: ${result.url}]` },
-          { role: "user", content: `网页内容：\n${fetchContent || "未能获取到内容。"}\n\n请根据以上网页内容继续生成角色卡，或提出更多问题。` }
+          { role: "user", content: `网页内容：\n${fetchContent || "未能获取到内容。"}\n\n${continuationHint}` }
         ]
       };
     }
@@ -159,6 +192,18 @@ export async function sendLlmTurn(
   }
 
   throw new Error("Unexpected end of search loop.");
+}
+
+function buildSearchContinuationHint(remainingRounds: number, isEdit: boolean): string {
+  if (remainingRounds <= 0) {
+    return isEdit
+      ? "搜索与网页抓取次数已达上限，禁止再调用 web_search 或 web_fetch。请立即基于已有信息调用 submit_card 提交修改后的卡片。"
+      : "搜索与网页抓取次数已达上限，禁止再调用 web_search 或 web_fetch。请立即基于已有信息调用 ask_user 提问，或（如已完成采访）调用 submit_card 提交角色卡。";
+  }
+
+  return isEdit
+    ? `请根据以上资料继续编辑角色卡（最多还可再搜索或抓取 ${remainingRounds} 次）。`
+    : `请根据以上资料继续生成角色卡，或提出更多问题（最多还可再搜索或抓取 ${remainingRounds} 次）。`;
 }
 
 const RETRYABLE_STATUS = new Set([408, 425, 429, 500, 502, 503, 504]);
@@ -346,13 +391,13 @@ function hasCompletedInterview(request: LlmTurnRequest): boolean {
 function buildEditProviderPayload(request: LlmTurnRequest, ctx?: ProviderCallContext): ProviderPayload {
   switch (request.config.provider) {
     case "openai":
-      return buildEditOpenAiPayload(request, "https://api.openai.com/v1");
+      return buildEditOpenAiPayload(request, "https://api.openai.com/v1", ctx);
     case "openai-compatible":
-      return buildEditOpenAiPayload(request, request.config.baseUrl);
+      return buildEditOpenAiPayload(request, request.config.baseUrl, ctx);
     case "anthropic":
-      return buildEditAnthropicPayload(request);
+      return buildEditAnthropicPayload(request, ctx);
     case "gemini":
-      return buildEditGeminiPayload(request);
+      return buildEditGeminiPayload(request, ctx);
     case "wris":
       return buildWrisPayload(request, true, ctx);
     default:
@@ -374,7 +419,7 @@ function buildWrisPayload(request: LlmTurnRequest, edit: boolean, ctx?: Provider
   const init: RequestInit = {
     method: "POST",
     headers,
-    body: JSON.stringify(buildOpenAiCompatibleBody(request, edit))
+    body: JSON.stringify(buildOpenAiCompatibleBody(request, edit, ctx))
   };
   if (typeof window !== "undefined") {
     init.credentials = "include";
@@ -388,8 +433,9 @@ function buildWrisPayload(request: LlmTurnRequest, edit: boolean, ctx?: Provider
 }
 
 // OpenAI 兼容 chat/completions 请求体（官方 OpenAI / 自建兼容服务 / wris 中转共用）
-function buildOpenAiCompatibleBody(request: LlmTurnRequest, edit: boolean): Record<string, unknown> {
+function buildOpenAiCompatibleBody(request: LlmTurnRequest, edit: boolean, ctx?: ProviderCallContext): Record<string, unknown> {
   const prompt = edit ? buildEditUserPrompt(request) : buildUserPrompt(request);
+  const searchOptions = { disableSearch: ctx?.disableSearch, disableWebSearch: ctx?.disableWebSearch };
   const content: unknown[] = [
     {
       type: "text",
@@ -414,8 +460,8 @@ function buildOpenAiCompatibleBody(request: LlmTurnRequest, edit: boolean): Reco
       {
         role: "system",
         content: edit
-          ? `${editorSystemPrompt()}\n\n${editorFallbackJsonInstruction}`
-          : `${generatorSystemPrompt(request.mode)}\n\n${fallbackJsonInstruction}`
+          ? `${editorSystemPrompt(searchOptions)}\n\n${getEditorFallbackJsonInstruction(searchOptions)}`
+          : `${generatorSystemPrompt(request.mode, searchOptions)}\n\n${getFallbackJsonInstruction(searchOptions)}`
       },
       {
         role: "user",
@@ -426,7 +472,7 @@ function buildOpenAiCompatibleBody(request: LlmTurnRequest, edit: boolean): Reco
   };
 
   if (request.config.useTools !== false) {
-    body.tools = edit ? openAiEditorTools() : openAiTools(request.mode);
+    body.tools = edit ? openAiEditorTools(searchOptions) : openAiTools(request.mode, searchOptions);
     body.tool_choice = "auto";
   } else {
     body.response_format = { type: "json_object" };
@@ -435,7 +481,7 @@ function buildOpenAiCompatibleBody(request: LlmTurnRequest, edit: boolean): Reco
   return body;
 }
 
-function buildEditOpenAiPayload(request: LlmTurnRequest, defaultBaseUrl?: string): ProviderPayload {
+function buildEditOpenAiPayload(request: LlmTurnRequest, defaultBaseUrl?: string, ctx?: ProviderCallContext): ProviderPayload {
   const baseUrl = normalizeBaseUrl(request.config.baseUrl || defaultBaseUrl);
   if (!baseUrl) {
     throw new Error("OpenAI-compatible providers need a base URL.");
@@ -449,26 +495,27 @@ function buildEditOpenAiPayload(request: LlmTurnRequest, defaultBaseUrl?: string
         Authorization: `Bearer ${request.config.apiKey}`,
         "Content-Type": "application/json"
       },
-      body: JSON.stringify(buildOpenAiCompatibleBody(request, true))
+      body: JSON.stringify(buildOpenAiCompatibleBody(request, true, ctx))
     },
     parser: parseOpenAiResponse
   };
 }
 
-function buildEditAnthropicPayload(request: LlmTurnRequest): ProviderPayload {
+function buildEditAnthropicPayload(request: LlmTurnRequest, ctx?: ProviderCallContext): ProviderPayload {
   const baseUrl = normalizeBaseUrl(request.config.baseUrl || "https://api.anthropic.com/v1");
   const prompt = buildEditUserPrompt(request);
+  const searchOptions = { disableSearch: ctx?.disableSearch, disableWebSearch: ctx?.disableWebSearch };
   const content: unknown[] = [
     {
       type: "text",
-      text: `${prompt}\n\n${editorFallbackJsonInstruction}`
+      text: `${prompt}\n\n${getEditorFallbackJsonInstruction(searchOptions)}`
     }
   ];
 
   const body: Record<string, unknown> = {
     model: request.config.model,
     max_tokens: 4096,
-    system: editorSystemPrompt(),
+    system: editorSystemPrompt(searchOptions),
     messages: [
       {
         role: "user",
@@ -478,7 +525,7 @@ function buildEditAnthropicPayload(request: LlmTurnRequest): ProviderPayload {
   };
 
   if (request.config.useTools !== false) {
-    body.tools = anthropicEditorTools();
+    body.tools = anthropicEditorTools(searchOptions);
   }
 
   return {
@@ -496,9 +543,10 @@ function buildEditAnthropicPayload(request: LlmTurnRequest): ProviderPayload {
   };
 }
 
-function buildEditGeminiPayload(request: LlmTurnRequest): ProviderPayload {
+function buildEditGeminiPayload(request: LlmTurnRequest, ctx?: ProviderCallContext): ProviderPayload {
   const baseUrl = normalizeBaseUrl(request.config.baseUrl || "https://generativelanguage.googleapis.com/v1beta");
-  const prompt = `${editorSystemPrompt()}\n\n${editorFallbackJsonInstruction}\n\n${buildEditUserPrompt(request)}`;
+  const searchOptions = { disableSearch: ctx?.disableSearch, disableWebSearch: ctx?.disableWebSearch };
+  const prompt = `${editorSystemPrompt(searchOptions)}\n\n${getEditorFallbackJsonInstruction(searchOptions)}\n\n${buildEditUserPrompt(request)}`;
   const parts: unknown[] = [
     {
       text: prompt
@@ -518,7 +566,7 @@ function buildEditGeminiPayload(request: LlmTurnRequest): ProviderPayload {
   };
 
   if (request.config.useTools !== false) {
-    body.tools = geminiEditorTools();
+    body.tools = geminiEditorTools(searchOptions);
   } else {
     body.generationConfig = {
       temperature: 0.8,
@@ -542,7 +590,7 @@ function buildEditGeminiPayload(request: LlmTurnRequest): ProviderPayload {
   };
 }
 
-function buildOpenAiPayload(request: LlmTurnRequest, defaultBaseUrl?: string): ProviderPayload {
+function buildOpenAiPayload(request: LlmTurnRequest, defaultBaseUrl?: string, ctx?: ProviderCallContext): ProviderPayload {
   const baseUrl = normalizeBaseUrl(request.config.baseUrl || defaultBaseUrl);
   if (!baseUrl) {
     throw new Error("OpenAI-compatible providers need a base URL.");
@@ -556,19 +604,20 @@ function buildOpenAiPayload(request: LlmTurnRequest, defaultBaseUrl?: string): P
         Authorization: `Bearer ${request.config.apiKey}`,
         "Content-Type": "application/json"
       },
-      body: JSON.stringify(buildOpenAiCompatibleBody(request, false))
+      body: JSON.stringify(buildOpenAiCompatibleBody(request, false, ctx))
     },
     parser: parseOpenAiResponse
   };
 }
 
-function buildAnthropicPayload(request: LlmTurnRequest): ProviderPayload {
+function buildAnthropicPayload(request: LlmTurnRequest, ctx?: ProviderCallContext): ProviderPayload {
   const baseUrl = normalizeBaseUrl(request.config.baseUrl || "https://api.anthropic.com/v1");
   const prompt = buildUserPrompt(request);
+  const searchOptions = { disableSearch: ctx?.disableSearch, disableWebSearch: ctx?.disableWebSearch };
   const content: unknown[] = [
     {
       type: "text",
-      text: `${prompt}\n\n${fallbackJsonInstruction}`
+      text: `${prompt}\n\n${getFallbackJsonInstruction(searchOptions)}`
     },
     ...request.media
       .filter((item) => item.kind === "image")
@@ -585,7 +634,7 @@ function buildAnthropicPayload(request: LlmTurnRequest): ProviderPayload {
   const body: Record<string, unknown> = {
     model: request.config.model,
     max_tokens: 4096,
-    system: generatorSystemPrompt(request.mode),
+    system: generatorSystemPrompt(request.mode, searchOptions),
     messages: [
       {
         role: "user",
@@ -595,7 +644,7 @@ function buildAnthropicPayload(request: LlmTurnRequest): ProviderPayload {
   };
 
   if (request.config.useTools !== false) {
-    body.tools = anthropicTools(request.mode);
+    body.tools = anthropicTools(request.mode, searchOptions);
   }
 
   return {
@@ -613,9 +662,10 @@ function buildAnthropicPayload(request: LlmTurnRequest): ProviderPayload {
   };
 }
 
-function buildGeminiPayload(request: LlmTurnRequest): ProviderPayload {
+function buildGeminiPayload(request: LlmTurnRequest, ctx?: ProviderCallContext): ProviderPayload {
   const baseUrl = normalizeBaseUrl(request.config.baseUrl || "https://generativelanguage.googleapis.com/v1beta");
-  const prompt = `${generatorSystemPrompt(request.mode)}\n\n${fallbackJsonInstruction}\n\n${buildUserPrompt(request)}`;
+  const searchOptions = { disableSearch: ctx?.disableSearch, disableWebSearch: ctx?.disableWebSearch };
+  const prompt = `${generatorSystemPrompt(request.mode, searchOptions)}\n\n${getFallbackJsonInstruction(searchOptions)}\n\n${buildUserPrompt(request)}`;
   const parts: unknown[] = [
     {
       text: prompt
@@ -641,7 +691,7 @@ function buildGeminiPayload(request: LlmTurnRequest): ProviderPayload {
   };
 
   if (request.config.useTools !== false) {
-    body.tools = geminiTools(request.mode);
+    body.tools = geminiTools(request.mode, searchOptions);
   } else {
     body.generationConfig = {
       temperature: 0.8,

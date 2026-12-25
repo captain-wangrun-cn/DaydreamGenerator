@@ -60,20 +60,65 @@ const webSearchRules = `
 - 如果搜索没有可用结果，继续用已有信息推进，但仍必须遵守先 ask_user 再 submit_card 的规则。
 `.trim();
 
-export function generatorSystemPrompt(mode?: CardMode): string {
+export type PromptSearchOptions = {
+  disableSearch?: boolean;
+  disableWebSearch?: boolean;
+};
+
+const searchLimitReachedRule = `
+网络搜索限制：
+- 本轮搜索和网页抓取次数已达上限，禁止再次调用 web_search 或 web_fetch；请立即基于已有信息完成当前步骤。
+`.trim();
+
+const webSearchUnavailableRule = `
+网络搜索限制：
+- 当前环境未启用网络搜索服务，禁止调用 web_search；请直接基于已有信息完成当前步骤（如用户提供了明确链接，可按需使用 web_fetch）。
+`.trim();
+
+export function generatorSystemPrompt(mode?: CardMode, options?: PromptSearchOptions): string {
   const modeSection = mode === "story" ? storyModePrompt : normalModePrompt;
-  return `${baseSystemPrompt}\n\n${modeSection}\n\n${webSearchRules}`;
+  const searchSection = options?.disableSearch
+    ? searchLimitReachedRule
+    : options?.disableWebSearch
+      ? webSearchUnavailableRule
+      : webSearchRules;
+  return `${baseSystemPrompt}\n\n${modeSection}\n\n${searchSection}`;
 }
 
-export const fallbackJsonInstruction = `
-如果当前 API 不支持 tool call，你必须只返回严格 JSON，格式三选一：
-{"action":"web_search","query":"搜索关键词"}
-{"action":"web_fetch","url":"https://example.com/page"}
-{"action":"ask_user","message":"简短说明","thinking":"可选：面向用户的简短推理摘要，不要写隐藏思维链","questions":[{"question":"问题1","options":[{"label":"选项A","description":"简短影响说明"},{"label":"选项B","description":"简短影响说明"},{"label":"选项C","description":"简短影响说明"}]}]}
-{"action":"submit_card","status":"draft","message":"简短说明","thinking":"可选：面向用户的简短推理摘要，不要写隐藏思维链","card":{"spec":"chara_card_v2","spec_version":"2.0","data":{...}}}
-没有完成至少一轮 ask_user 问答前，只能返回 ask_user 或 web_search 或 web_fetch，不能返回 submit_card。
+export function getFallbackJsonInstruction(options?: PromptSearchOptions): string {
+  const lines: string[] = [];
+  if (!options?.disableSearch && !options?.disableWebSearch) {
+    lines.push(`{"action":"web_search","query":"搜索关键词"}`);
+  }
+  if (!options?.disableSearch) {
+    lines.push(`{"action":"web_fetch","url":"https://example.com/page"}`);
+  }
+  lines.push(
+    `{"action":"ask_user","message":"简短说明","thinking":"可选：面向用户的简短推理摘要，不要写隐藏思维链","questions":[{"question":"问题1","options":[{"label":"选项A","description":"简短影响说明"},{"label":"选项B","description":"简短影响说明"},{"label":"选项C","description":"简短影响说明"}]}]}`,
+    `{"action":"submit_card","status":"draft","message":"简短说明","thinking":"可选：面向用户的简短推理摘要，不要写隐藏思维链","card":{"spec":"chara_card_v2","spec_version":"2.0","data":{...}}}`
+  );
+
+  const allowedBeforeInterview = options?.disableSearch
+    ? "ask_user"
+    : options?.disableWebSearch
+      ? "ask_user 或 web_fetch"
+      : "ask_user 或 web_search 或 web_fetch";
+
+  const extraRule = options?.disableSearch
+    ? "\n搜索与网页抓取次数已达上限，禁止返回 web_search 或 web_fetch，必须立即返回 ask_user 或 submit_card。"
+    : options?.disableWebSearch
+      ? "\n网络搜索不可用，禁止返回 web_search。"
+      : "";
+
+  return `
+如果当前 API 不支持 tool call，你必须只返回严格 JSON，格式如下：
+${lines.join("\n")}
+没有完成至少一轮 ask_user 问答前，只能返回 ${allowedBeforeInterview}，不能返回 submit_card。${extraRule}
 严格要求：你的回复必须且只能是一个 JSON 对象。禁止在 JSON 前后输出任何解释、问候、Markdown 标记（如 \`\`\`json）、思考过程或其他文字。直接以 { 开头，以 } 结尾。
 `.trim();
+}
+
+export const fallbackJsonInstruction = getFallbackJsonInstruction();
 
 export function buildUserPrompt(input: {
   kind: CardKind;
@@ -190,16 +235,41 @@ const editorWebSearchRules = `
 - 如果搜索没有可用结果，继续用已有信息推进编辑。
 `.trim();
 
-export function editorSystemPrompt(): string {
-  return `${editorSystemPromptBase}\n\n${editorWebSearchRules}`;
+export function editorSystemPrompt(options?: PromptSearchOptions): string {
+  const searchSection = options?.disableSearch
+    ? searchLimitReachedRule
+    : options?.disableWebSearch
+      ? webSearchUnavailableRule
+      : editorWebSearchRules;
+  return `${editorSystemPromptBase}\n\n${searchSection}`;
 }
 
-export const editorFallbackJsonInstruction = `
-如果当前 API 不支持 tool call，你必须只返回严格 JSON，格式二选一：
-{"action":"web_search","query":"搜索关键词"}
-{"action":"submit_card","status":"draft","message":"简短说明","thinking":"可选：面向用户的简短推理摘要，不要写隐藏思维链","card":{"spec":"chara_card_v2","spec_version":"2.0","data":{...}}}
+export function getEditorFallbackJsonInstruction(options?: PromptSearchOptions): string {
+  const lines: string[] = [];
+  if (!options?.disableSearch && !options?.disableWebSearch) {
+    lines.push(`{"action":"web_search","query":"搜索关键词"}`);
+  }
+  if (!options?.disableSearch) {
+    lines.push(`{"action":"web_fetch","url":"https://example.com/page"}`);
+  }
+  lines.push(
+    `{"action":"submit_card","status":"draft","message":"简短说明","thinking":"可选：面向用户的简短推理摘要，不要写隐藏思维链","card":{"spec":"chara_card_v2","spec_version":"2.0","data":{...}}}`
+  );
+
+  const extraRule = options?.disableSearch
+    ? "\n搜索与网页抓取次数已达上限，禁止返回 web_search 或 web_fetch，必须立即返回 submit_card。"
+    : options?.disableWebSearch
+      ? "\n网络搜索不可用，禁止返回 web_search。"
+      : "";
+
+  return `
+如果当前 API 不支持 tool call，你必须只返回严格 JSON，格式如下：
+${lines.join("\n")}${extraRule}
 严格要求：你的回复必须且只能是一个 JSON 对象。禁止在 JSON 前后输出任何解释、问候、Markdown 标记（如 \`\`\`json）、思考过程或其他文字。直接以 { 开头，以 } 结尾。
 `.trim();
+}
+
+export const editorFallbackJsonInstruction = getEditorFallbackJsonInstruction();
 
 export function buildEditUserPrompt(input: {
   currentCard?: CharacterCardV2;

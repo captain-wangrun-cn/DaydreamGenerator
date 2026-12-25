@@ -50,12 +50,13 @@ export async function POST(request: Request) {
 
     // wris 账户通道：把请求里的 .wris.me 会话 Cookie 透传给 api.wris.me 中转做鉴权/配额
     const wrisCookie = body.config.provider === "wris" ? request.headers.get("cookie") : null;
+    const disableWebSearch = !hasServerSearchKey(body.config.tavilyKey);
 
     if (request.headers.get("accept")?.includes("text/event-stream")) {
-      return streamLlmTurn(body, wrisCookie);
+      return streamLlmTurn(body, wrisCookie, disableWebSearch);
     }
 
-    const result = await sendLlmTurn(body, undefined, { search: serverSearch, fetch: serverFetch, wrisCookie });
+    const result = await sendLlmTurn(body, undefined, { search: serverSearch, fetch: serverFetch, wrisCookie, disableWebSearch });
     return NextResponse.json(result);
   } catch (error) {
     const { message, detail } = formatLlmProxyError(error);
@@ -66,7 +67,7 @@ export async function POST(request: Request) {
   }
 }
 
-function streamLlmTurn(body: LlmTurnRequest, wrisCookie: string | null): Response {
+function streamLlmTurn(body: LlmTurnRequest, wrisCookie: string | null, disableWebSearch: boolean): Response {
   const encoder = new TextEncoder();
 
   const stream = new ReadableStream<Uint8Array>({
@@ -76,7 +77,7 @@ function streamLlmTurn(body: LlmTurnRequest, wrisCookie: string | null): Respons
       };
 
       try {
-        const result = await sendLlmTurn(body, (event) => send("progress", event), { search: serverSearch, fetch: serverFetch, wrisCookie });
+        const result = await sendLlmTurn(body, (event) => send("progress", event), { search: serverSearch, fetch: serverFetch, wrisCookie, disableWebSearch });
         send("result", result);
       } catch (error) {
         const { message, detail } = formatLlmProxyError(error);
@@ -117,10 +118,14 @@ function formatLlmProxyError(error: unknown): { message: string; detail: string 
   };
 }
 
+function hasServerSearchKey(clientKey?: string): boolean {
+  return Boolean((process.env.TAVILY_API_KEY || clientKey || "").trim());
+}
+
 async function serverSearch(query: string, clientKey?: string): Promise<WebSearchResultItem[]> {
-  const apiKey = process.env.TAVILY_API_KEY || clientKey || "";
+  const apiKey = (process.env.TAVILY_API_KEY || clientKey || "").trim();
   if (!apiKey) {
-    return [];
+    throw new Error("未配置 Tavily API Key，网络搜索当前不可用。");
   }
 
   try {

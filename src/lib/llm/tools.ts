@@ -1,7 +1,22 @@
 import { cardJsonSchemaDescription } from "@/lib/llm/prompt";
 import type { CardMode } from "@/lib/llm/types";
 
-export function openAiTools(mode?: CardMode) {
+export type ToolFilterOptions = {
+  disableSearch?: boolean;
+  disableWebSearch?: boolean;
+};
+
+function filterToolByName(name: string, options?: ToolFilterOptions): boolean {
+  if (options?.disableSearch && (name === "web_search" || name === "web_fetch")) {
+    return false;
+  }
+  if (options?.disableWebSearch && name === "web_search") {
+    return false;
+  }
+  return true;
+}
+
+export function openAiTools(mode?: CardMode, options?: ToolFilterOptions) {
   return [
     {
       type: "function",
@@ -35,10 +50,10 @@ export function openAiTools(mode?: CardMode) {
         parameters: submitCardParameters(mode)
       }
     }
-  ];
+  ].filter((tool) => filterToolByName(tool.function.name, options));
 }
 
-export function anthropicTools(mode?: CardMode) {
+export function anthropicTools(mode?: CardMode, options?: ToolFilterOptions) {
   return [
     {
       name: "web_search",
@@ -60,10 +75,10 @@ export function anthropicTools(mode?: CardMode) {
       description: "Submit a draft or final SillyTavern Character Card V2.",
       input_schema: submitCardParameters(mode)
     }
-  ];
+  ].filter((tool) => filterToolByName(tool.name, options));
 }
 
-export function geminiTools(mode?: CardMode) {
+export function geminiTools(mode?: CardMode, options?: ToolFilterOptions) {
   return [
     {
       functionDeclarations: [
@@ -87,7 +102,7 @@ export function geminiTools(mode?: CardMode) {
           description: "Submit a draft or final SillyTavern Character Card V2.",
           parameters: submitCardParameters(mode)
         }
-      ]
+      ].filter((tool) => filterToolByName(tool.name, options))
     }
   ];
 }
@@ -204,16 +219,16 @@ function submitCardParameters(mode?: CardMode) {
   };
 }
 
-export function openAiEditorTools() {
-  return openAiTools().filter((tool) => tool.function.name !== "ask_user");
+export function openAiEditorTools(options?: ToolFilterOptions) {
+  return openAiTools(undefined, options).filter((tool) => tool.function.name !== "ask_user");
 }
 
-export function anthropicEditorTools() {
-  return anthropicTools().filter((tool) => tool.name !== "ask_user");
+export function anthropicEditorTools(options?: ToolFilterOptions) {
+  return anthropicTools(undefined, options).filter((tool) => tool.name !== "ask_user");
 }
 
-export function geminiEditorTools() {
-  return geminiTools().map((group) => ({
+export function geminiEditorTools(options?: ToolFilterOptions) {
+  return geminiTools(undefined, options).map((group) => ({
     functionDeclarations: group.functionDeclarations.filter((tool) => tool.name !== "ask_user")
   }));
 }
