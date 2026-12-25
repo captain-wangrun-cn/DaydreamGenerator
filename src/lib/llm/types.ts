@@ -107,6 +107,7 @@ export type LlmTurnOrSearchResult = LlmTurnResult | WebSearchCall | WebFetchCall
 
 export type ProviderPayload = {
   url: string;
+  fallbackUrl?: string;
   init: RequestInit;
   parser: (response: unknown, kind: CardKind) => LlmTurnOrSearchResult;
 };

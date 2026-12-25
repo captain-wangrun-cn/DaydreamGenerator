@@ -2488,7 +2488,10 @@ async function sendProxiedLlmTurn(request: {
   }
 
   if (!finalResult) {
-    throw new Error("LLM 代理没有返回生成结果。");
+    throw new LlmClientError(
+      "LLM 代理连接中断，未返回生成结果（可能因上游响应超时或移动端切后台断开；建议开启「浏览器直连优先」后重试）。",
+      "SSE stream from /api/llm closed before emitting a result or error event."
+    );
   }
 
   return finalResult;
@@ -2507,7 +2510,7 @@ async function* readServerEvents(body: ReadableStream<Uint8Array>): AsyncGenerat
       }
 
       buffer += decoder.decode(value, { stream: true });
-      const parts = buffer.split(/\n\n/);
+      const parts = buffer.split(/\r?\n\r?\n/);
       buffer = parts.pop() ?? "";
 
       for (const part of parts) {

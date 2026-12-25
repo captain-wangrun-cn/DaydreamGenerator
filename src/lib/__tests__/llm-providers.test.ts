@@ -403,7 +403,8 @@ describe("Gemini-compatible provider and video media", () => {
       media: [sampleImage, sampleVideo, sampleText]
     });
 
-    expect(payload.url).toBe("https://proxy.example.com/v1beta/models/gemini-2.5-flash:generateContent?key=gem-test-key");
+    expect(payload.url).toBe("https://proxy.example.com/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse&key=gem-test-key");
+    expect(payload.fallbackUrl).toBe("https://proxy.example.com/v1beta/models/gemini-2.5-flash:generateContent?key=gem-test-key");
     const headers = payload.init.headers as Record<string, string>;
     expect(headers["x-goog-api-key"]).toBe("gem-test-key");
 
@@ -520,7 +521,8 @@ describe("Gemini-compatible provider and video media", () => {
         baseUrl: "https://newapi.example.com"
       }
     });
-    expect(payload.url).toBe("https://newapi.example.com/v1beta/models/gemini-2.5-flash:generateContent?key=gem-test-key");
+    expect(payload.url).toBe("https://newapi.example.com/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse&key=gem-test-key");
+    expect(payload.fallbackUrl).toBe("https://newapi.example.com/v1beta/models/gemini-2.5-flash:generateContent?key=gem-test-key");
 
     vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
       new Response("<!doctype html><html><title>New API</title></html>", {
@@ -567,6 +569,80 @@ describe("Gemini-compatible provider and video media", () => {
     expect(specProp.enum).toEqual(["chara_card_v2"]);
     const dataProps = ((cardProps.properties as Record<string, Record<string, unknown>>).data.properties) as Record<string, unknown>;
     expect(dataProps).not.toHaveProperty("extensions");
+  });
+
+  it("parses Gemini SSE streams with split JSON tokens, thought parts, and falls back on 404", async () => {
+    const payload = buildProviderPayload({
+      ...baseRequest,
+      config: {
+        provider: "gemini-compatible",
+        apiKey: "gem-test-key",
+        model: "gemini-2.5-flash",
+        baseUrl: "https://proxy.example.com/v1beta"
+      }
+    });
+
+    const sseBody = [
+      `data: ${JSON.stringify({ candidates: [{ content: { parts: [{ text: "分析视频内容", thought: true }] } }] })}`,
+      `data: ${JSON.stringify({ candidates: [{ content: { parts: [{ text: "并提炼角色关系。", thought: true }] } }] })}`,
+      `data: ${JSON.stringify({ candidates: [{ content: { parts: [{ text: '{"action":"ask_' }] } }] })}`,
+      `data: ${JSON.stringify({ candidates: [{ content: { parts: [{ text: 'user","questions":[{"question":"想用哪种开场？","options":[{"label":"雨夜"},{"label":"白昼"},{"label":"深夜"}]}]}' }] }, finishReason: "STOP" }] })}`,
+      `data: [DONE]`
+    ].join("\n\n");
+
+    const parsed = payload.parser(sseBody, "character");
+    expect(parsed.action).toBe("ask_user");
+    if (parsed.action === "ask_user") {
+      expect(parsed.thinking).toBe("分析视频内容并提炼角色关系。");
+      expect(parsed.questions[0]?.question).toBe("想用哪种开场？");
+    }
+
+    // Fallback to :generateContent when :streamGenerateContent returns 404
+    const seenUrls: string[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (url) => {
+      seenUrls.push(String(url));
+      if (String(url).includes(":streamGenerateContent")) {
+        return new Response(JSON.stringify({ error: { message: "Not Found" } }), {
+          status: 404,
+          headers: { "Content-Type": "application/json" }
+        });
+      }
+      return new Response(JSON.stringify({
+        candidates: [{
+          content: {
+            parts: [{
+              functionCall: {
+                name: "ask_user",
+                args: {
+                  questions: [{
+                    question: "希望什么关系？",
+                    options: [{ label: "宿敌" }, { label: "青梅" }, { label: "陌生人" }]
+                  }]
+                }
+              }
+            }]
+          }
+        }]
+      }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" }
+      });
+    });
+
+    const fallbackResult = await sendLlmTurn({
+      ...baseRequest,
+      config: {
+        provider: "gemini-compatible",
+        apiKey: "gem-test-key",
+        model: "gemini-2.5-flash",
+        baseUrl: "https://proxy.example.com/v1beta"
+      }
+    });
+
+    expect(fallbackResult.action).toBe("ask_user");
+    expect(seenUrls).toHaveLength(2);
+    expect(seenUrls[0]).toContain(":streamGenerateContent");
+    expect(seenUrls[1]).toContain(":generateContent");
   });
 
   it("lists Gemini-compatible models via /api/models", async () => {

@@ -5,6 +5,11 @@ import { LlmRequestError, sendLlmTurn } from "@/lib/llm/providers";
 import type { LlmProgressEvent, LlmTurnRequest, LlmTurnResult, WebSearchResultItem } from "@/lib/llm/types";
 
 export const runtime = "nodejs";
+export const dynamic = "force-dynamic";
+export const maxDuration = 300;
+
+const SERVER_SOFT_DEADLINE_MS = 260_000;
+const SSE_HEARTBEAT_INTERVAL_MS = 10_000;
 
 const requestSchema = z.object({
   config: z.object({
@@ -53,10 +58,16 @@ export async function POST(request: Request) {
     const disableWebSearch = !hasServerSearchKey(body.config.tavilyKey);
 
     if (request.headers.get("accept")?.includes("text/event-stream")) {
-      return streamLlmTurn(body, wrisCookie, disableWebSearch);
+      return streamLlmTurn(body, wrisCookie, disableWebSearch, request.signal);
     }
 
-    const result = await sendLlmTurn(body, undefined, { search: serverSearch, fetch: serverFetch, wrisCookie, disableWebSearch });
+    const result = await sendLlmTurn(body, undefined, {
+      search: serverSearch,
+      fetch: serverFetch,
+      wrisCookie,
+      disableWebSearch,
+      signal: request.signal
+    });
     return NextResponse.json(result);
   } catch (error) {
     const { message, detail } = formatLlmProxyError(error);
@@ -67,23 +78,84 @@ export async function POST(request: Request) {
   }
 }
 
-function streamLlmTurn(body: LlmTurnRequest, wrisCookie: string | null, disableWebSearch: boolean): Response {
+function streamLlmTurn(
+  body: LlmTurnRequest,
+  wrisCookie: string | null,
+  disableWebSearch: boolean,
+  requestSignal?: AbortSignal
+): Response {
   const encoder = new TextEncoder();
 
   const stream = new ReadableStream<Uint8Array>({
     async start(controller) {
-      const send = (event: "progress" | "result" | "error", data: LlmProgressEvent | LlmTurnResult | { error: string; detail?: string }) => {
-        controller.enqueue(encoder.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`));
+      let closed = false;
+      const deadlineController = new AbortController();
+      let hitDeadline = false;
+
+      const onRequestAbort = () => {
+        deadlineController.abort(requestSignal?.reason);
+      };
+      if (requestSignal) {
+        if (requestSignal.aborted) {
+          deadlineController.abort(requestSignal.reason);
+        } else {
+          requestSignal.addEventListener("abort", onRequestAbort, { once: true });
+        }
+      }
+
+      const safeEnqueue = (chunk: string) => {
+        if (closed) return;
+        try {
+          controller.enqueue(encoder.encode(chunk));
+        } catch {
+          closed = true;
+        }
       };
 
+      const send = (event: "progress" | "result" | "error", data: LlmProgressEvent | LlmTurnResult | { error: string; detail?: string }) => {
+        safeEnqueue(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+      };
+
+      const heartbeat = setInterval(() => {
+        safeEnqueue(": ping\n\n");
+      }, SSE_HEARTBEAT_INTERVAL_MS);
+
+      const deadlineTimer = setTimeout(() => {
+        hitDeadline = true;
+        deadlineController.abort();
+      }, SERVER_SOFT_DEADLINE_MS);
+
       try {
-        const result = await sendLlmTurn(body, (event) => send("progress", event), { search: serverSearch, fetch: serverFetch, wrisCookie, disableWebSearch });
+        const result = await sendLlmTurn(body, (event) => send("progress", event), {
+          search: serverSearch,
+          fetch: serverFetch,
+          wrisCookie,
+          disableWebSearch,
+          signal: deadlineController.signal
+        });
         send("result", result);
       } catch (error) {
-        const { message, detail } = formatLlmProxyError(error);
-        send("error", { error: message, detail });
+        if (hitDeadline) {
+          send("error", {
+            error: "上游模型响应超时（超过 260 秒）。建议开启「浏览器直连优先」、压缩视频或更换更快的模型重试。",
+            detail: "Vercel 代理在达到硬超时前主动中止了等待，避免连接静默断开。"
+          });
+        } else {
+          const { message, detail } = formatLlmProxyError(error);
+          send("error", { error: message, detail });
+        }
       } finally {
-        controller.close();
+        clearInterval(heartbeat);
+        clearTimeout(deadlineTimer);
+        requestSignal?.removeEventListener("abort", onRequestAbort);
+        if (!closed) {
+          closed = true;
+          try {
+            controller.close();
+          } catch {
+            // Stream already closed
+          }
+        }
       }
     }
   });
@@ -92,7 +164,8 @@ function streamLlmTurn(body: LlmTurnRequest, wrisCookie: string | null, disableW
     headers: {
       "Content-Type": "text/event-stream; charset=utf-8",
       "Cache-Control": "no-cache, no-transform",
-      Connection: "keep-alive"
+      Connection: "keep-alive",
+      "X-Accel-Buffering": "no"
     }
   });
 }
@@ -138,7 +211,8 @@ async function serverSearch(query: string, clientKey?: string): Promise<WebSearc
         search_depth: "basic",
         max_results: 5,
         include_answer: false
-      })
+      }),
+      signal: AbortSignal.timeout(15000)
     });
 
     if (!response.ok) {

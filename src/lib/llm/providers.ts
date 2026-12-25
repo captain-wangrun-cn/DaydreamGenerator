@@ -71,6 +71,8 @@ export async function sendLlmTurn(
     wrisCookie?: string | null;
     disableWebSearch?: boolean;
     maxSearchRounds?: number;
+    signal?: AbortSignal;
+    timeoutMs?: number;
   } = {}
 ): Promise<LlmTurnResult> {
   const maxSearchRounds = options.maxSearchRounds ?? 5;
@@ -87,13 +89,25 @@ export async function sendLlmTurn(
       disableWebSearch: isFinalRound || webSearchUnavailable
     });
     await onProgress?.({ type: "provider_connecting", round });
+    let activeUrl = payload.url;
     let fetched: { response: Response; json: unknown; responseText: string };
+    const fetchOpts = {
+      signal: options.signal,
+      timeoutMs: options.timeoutMs,
+      onConnected: (status: number) => onProgress?.({ type: "provider_connected", round, status }),
+      onFirstByte: () => onProgress?.({ type: "provider_first_byte", round }),
+      onChunk: (chunk: string) => onProgress?.({ type: "token", text: chunk })
+    };
     try {
-      fetched = await fetchLlmWithRetry(payload.url, payload.init, {
-        onConnected: (status) => onProgress?.({ type: "provider_connected", round, status }),
-        onFirstByte: () => onProgress?.({ type: "provider_first_byte", round }),
-        onChunk: (chunk) => onProgress?.({ type: "token", text: chunk })
-      });
+      fetched = await fetchLlmWithRetry(activeUrl, payload.init, fetchOpts);
+      if (
+        !fetched.response.ok
+        && payload.fallbackUrl
+        && (fetched.response.status === 404 || fetched.response.status === 405 || fetched.response.status === 501)
+      ) {
+        activeUrl = payload.fallbackUrl;
+        fetched = await fetchLlmWithRetry(activeUrl, payload.init, fetchOpts);
+      }
     } catch (error) {
       // Emit checkpoint so frontend can resume from accumulated search context
       if (searches.length > 0) {
@@ -102,7 +116,7 @@ export async function sendLlmTurn(
       const message = error instanceof Error ? error.message : "Network request failed.";
       throw new LlmRequestError(
         `LLM request failed: ${message}`,
-        formatProviderRequestFailureDetail(payload.url, request.config.provider, error)
+        formatProviderRequestFailureDetail(activeUrl, request.config.provider, error)
       );
     }
 
@@ -115,7 +129,7 @@ export async function sendLlmTurn(
       const message = extractProviderError(json) ?? response.statusText;
       throw new LlmRequestError(
         `LLM request failed: ${message}`,
-        formatProviderErrorDetail(payload.url, request.config.provider, response, responseText, json),
+        formatProviderErrorDetail(activeUrl, request.config.provider, response, responseText, json),
         response.status
       );
     }
@@ -133,7 +147,7 @@ export async function sendLlmTurn(
       const message = error instanceof Error ? error.message : "LLM response parsing failed.";
       throw new LlmRequestError(
         `LLM response parsing failed: ${message}`,
-        formatProviderErrorDetail(payload.url, request.config.provider, response, responseText, json, error),
+        formatProviderErrorDetail(activeUrl, request.config.provider, response, responseText, json, error),
         response.status
       );
     }
@@ -218,11 +232,16 @@ function buildSearchContinuationHint(remainingRounds: number, isEdit: boolean): 
 }
 
 const RETRYABLE_STATUS = new Set([408, 425, 429, 500, 502, 503, 504]);
+const DEFAULT_CONNECT_TIMEOUT_MS = 90_000;
+const DEFAULT_IDLE_CHUNK_TIMEOUT_MS = 60_000;
+const SLOW_ATTEMPT_NO_RETRY_MS = 25_000;
 
 /**
  * Fetch an LLM endpoint with retry on transient failures (network errors,
  * 429 rate limits, 5xx). Non-retryable responses (e.g. 400/401) are returned
- * as-is for the caller to handle. Uses exponential backoff with jitter.
+ * as-is for the caller to handle. Uses exponential backoff with jitter,
+ * enforces connect/idle timeouts so hung upstreams fail fast instead of
+ * exhausting serverless runtime limits, and skips blind retries after slow attempts.
  */
 export async function fetchLlmWithRetry(
   url: string,
@@ -230,6 +249,9 @@ export async function fetchLlmWithRetry(
   options: {
     retries?: number;
     baseDelayMs?: number;
+    timeoutMs?: number;
+    idleTimeoutMs?: number;
+    signal?: AbortSignal;
     onConnected?: (status: number) => void | Promise<void>;
     onFirstByte?: () => void | Promise<void>;
     onChunk?: (chunk: string) => void | Promise<void>;
@@ -237,26 +259,81 @@ export async function fetchLlmWithRetry(
 ): Promise<{ response: Response; json: unknown; responseText: string }> {
   const retries = options.retries ?? 2;
   const baseDelayMs = options.baseDelayMs ?? 600;
+  const connectTimeoutMs = options.timeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS;
+  const idleTimeoutMs = options.idleTimeoutMs ?? DEFAULT_IDLE_CHUNK_TIMEOUT_MS;
   let lastError: unknown;
 
   for (let attempt = 0; attempt <= retries; attempt++) {
+    const startedAt = Date.now();
+    const controller = new AbortController();
+    let timedOutReason = "";
+
+    const onExternalAbort = () => {
+      controller.abort(options.signal?.reason);
+    };
+    if (options.signal) {
+      if (options.signal.aborted) {
+        throw new Error("请求已取消或超出服务端最长等待时间。");
+      }
+      options.signal.addEventListener("abort", onExternalAbort, { once: true });
+    }
+
+    let timer: ReturnType<typeof setTimeout> | undefined = setTimeout(() => {
+      timedOutReason = `上游模型超过 ${Math.round(connectTimeoutMs / 1000)} 秒未返回响应头（建议开启「浏览器直连优先」或检查中转站速度）。`;
+      controller.abort();
+    }, connectTimeoutMs);
+
+    const resetIdleTimer = () => {
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => {
+        timedOutReason = `上游模型流式响应中断（超过 ${Math.round(idleTimeoutMs / 1000)} 秒无新数据）。`;
+        controller.abort();
+      }, idleTimeoutMs);
+    };
+
     try {
-      const response = await fetch(url, init);
+      const response = await fetch(url, { ...init, signal: controller.signal });
+      resetIdleTimer();
       await options.onConnected?.(response.status);
       const responseText = await readResponseText(response, {
         onFirstByte: response.ok ? options.onFirstByte : undefined,
-        onChunk: response.ok ? options.onChunk : undefined
+        onChunk: async (chunk) => {
+          resetIdleTimer();
+          if (response.ok) {
+            await options.onChunk?.(chunk);
+          }
+        }
       });
       const json = parseResponseJson(responseText);
+      const elapsedMs = Date.now() - startedAt;
 
-      if (response.ok || !RETRYABLE_STATUS.has(response.status) || attempt === retries) {
+      if (
+        response.ok
+        || !RETRYABLE_STATUS.has(response.status)
+        || attempt === retries
+        || elapsedMs >= SLOW_ATTEMPT_NO_RETRY_MS
+      ) {
         return { response, json, responseText };
       }
     } catch (error) {
-      lastError = error;
-      if (attempt === retries) {
-        throw error;
+      const elapsedMs = Date.now() - startedAt;
+      lastError = timedOutReason
+        ? new Error(timedOutReason)
+        : options.signal?.aborted
+          ? new Error("请求已取消或超出服务端最长等待时间。")
+          : error;
+
+      if (
+        attempt === retries
+        || Boolean(timedOutReason)
+        || Boolean(options.signal?.aborted)
+        || elapsedMs >= SLOW_ATTEMPT_NO_RETRY_MS
+      ) {
+        throw lastError;
       }
+    } finally {
+      if (timer) clearTimeout(timer);
+      options.signal?.removeEventListener("abort", onExternalAbort);
     }
 
     const delay = baseDelayMs * 2 ** attempt + Math.random() * 250;
@@ -691,8 +768,11 @@ function buildGeminiPayload(
     headers["x-goog-api-key"] = request.config.apiKey;
   }
 
+  const encodedKey = encodeURIComponent(request.config.apiKey);
+
   return {
-    url: `${baseUrl}/models/${model}:generateContent${separator}key=${encodeURIComponent(request.config.apiKey)}`,
+    url: `${baseUrl}/models/${model}:streamGenerateContent${separator}alt=sse&key=${encodedKey}`,
+    fallbackUrl: `${baseUrl}/models/${model}:generateContent${separator}key=${encodedKey}`,
     init: {
       method: "POST",
       headers,
@@ -747,7 +827,8 @@ function parseAnthropicResponse(response: unknown, kind: CardKind): LlmTurnOrSea
 }
 
 function parseGeminiResponse(response: unknown, kind: CardKind): LlmTurnOrSearchResult {
-  const parts = getArray(getPath(response, ["candidates", 0, "content", "parts"]));
+  const normalizedResponse = normalizeGeminiResponsePayload(response);
+  const parts = getArray(getPath(normalizedResponse, ["candidates", 0, "content", "parts"]));
   const functionPart = parts.find((item) => isRecord(item) && isRecord(item.functionCall));
   const thinking = parts
     .filter((item) => isRecord(item) && item.thought === true && typeof item.text === "string")
@@ -770,11 +851,11 @@ function parseGeminiResponse(response: unknown, kind: CardKind): LlmTurnOrSearch
   const text = parts
     .filter((item) => isRecord(item) && item.thought !== true && typeof item.text === "string")
     .map((item) => String((item as { text: string }).text))
-    .join("\n");
+    .join("");
 
   if (!text.trim()) {
-    const blockReason = getPath<string>(response, ["promptFeedback", "blockReason"]);
-    const finishReason = getPath<string>(response, ["candidates", 0, "finishReason"]);
+    const blockReason = getPath<string>(normalizedResponse, ["promptFeedback", "blockReason"]);
+    const finishReason = getPath<string>(normalizedResponse, ["candidates", 0, "finishReason"]);
     if (blockReason) {
       throw new Error(`Gemini 响应被拦截（${blockReason}）。`);
     }
@@ -784,6 +865,116 @@ function parseGeminiResponse(response: unknown, kind: CardKind): LlmTurnOrSearch
   }
 
   return withThinking(parseFallbackJson(text, kind), thinking);
+}
+
+function normalizeGeminiResponsePayload(response: unknown): unknown {
+  if (typeof response === "string") {
+    const chunks = parseGeminiSseChunks(response);
+    if (chunks.length > 0) {
+      return mergeGeminiChunks(chunks);
+    }
+    return response;
+  }
+
+  if (Array.isArray(response)) {
+    const chunks = response.filter(isRecord);
+    if (chunks.length > 0) {
+      return mergeGeminiChunks(chunks);
+    }
+  }
+
+  if (isRecord(response)) {
+    const err = extractProviderError(response);
+    if (err && !response.candidates) {
+      throw new Error(err);
+    }
+  }
+
+  return response;
+}
+
+function parseGeminiSseChunks(raw: string): Record<string, unknown>[] {
+  const chunks: Record<string, unknown>[] = [];
+  const blocks = raw.split(/\r?\n\r?\n/);
+
+  for (const block of blocks) {
+    const dataLines = block
+      .split(/\r?\n/)
+      .filter((line) => line.startsWith("data:"))
+      .map((line) => line.slice(5).trimStart());
+
+    if (dataLines.length === 0) {
+      continue;
+    }
+
+    const payload = dataLines.join("\n").trim();
+    if (!payload || payload === "[DONE]") {
+      continue;
+    }
+
+    try {
+      const parsed = JSON.parse(payload);
+      if (isRecord(parsed)) {
+        chunks.push(parsed);
+      }
+    } catch {
+      // Ignore malformed SSE keepalive/partial lines
+    }
+  }
+
+  return chunks;
+}
+
+function mergeGeminiChunks(chunks: Record<string, unknown>[]): Record<string, unknown> {
+  const mergedParts: Record<string, unknown>[] = [];
+  let finishReason: string | undefined;
+  let promptFeedback: unknown;
+
+  for (const chunk of chunks) {
+    const err = extractProviderError(chunk);
+    if (err && !chunk.candidates) {
+      throw new Error(err);
+    }
+
+    if (chunk.promptFeedback) {
+      promptFeedback = chunk.promptFeedback;
+    }
+
+    const candidate = getPath<Record<string, unknown>>(chunk, ["candidates", 0]);
+    if (candidate && typeof candidate.finishReason === "string") {
+      finishReason = candidate.finishReason;
+    }
+
+    const parts = getArray(getPath(candidate, ["content", "parts"]));
+    for (const part of parts) {
+      if (!isRecord(part)) {
+        continue;
+      }
+
+      if (typeof part.text === "string" && !isRecord(part.functionCall)) {
+        const isThought = part.thought === true;
+        const prev = mergedParts[mergedParts.length - 1];
+        if (prev && typeof prev.text === "string" && !isRecord(prev.functionCall) && (prev.thought === true) === isThought) {
+          prev.text = `${prev.text}${part.text}`;
+          continue;
+        }
+      }
+
+      mergedParts.push({ ...part });
+    }
+  }
+
+  return {
+    candidates: [
+      {
+        content: {
+          parts: mergedParts
+        },
+        ...(finishReason ? { finishReason } : {})
+      }
+    ],
+    ...(promptFeedback ? { promptFeedback } : {})
+  };
 }
 
 function normalizeBaseUrl(url?: string): string {
