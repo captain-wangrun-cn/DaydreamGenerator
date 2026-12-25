@@ -5,12 +5,12 @@
 ## 功能
 
 - **Character Card V2** — 生成符合 SillyTavern 规范的角色卡 JSON / PNG
-- **多模型支持** — OpenAI、Gemini、Anthropic、任意 OpenAI 兼容端点
+- **多模型支持** — OpenAI、Gemini、Anthropic、任意 OpenAI / Gemini 兼容端点
 - **wris 账户通道** — 登录 wris.me 账号后免费限量使用托管模型，无需 API Key（每日次数与每分钟频率限制由 api.wris.me 服务端强制）
 - **浏览器直连** — API Key 留在浏览器，CORS 失败时才走后端临时代理
 - **网络搜索** — 识别到真实作品角色时，自动调用 Tavily 搜索官方设定
 - **智能采访** — LLM 先提问确认关键设定（支持单选/多选），再生成卡片
-- **多模态输入** — 截图、图片、视频作为参考素材（视频仅 Gemini）
+- **多模态输入** — 截图、图片、视频作为参考素材（视频仅 Gemini / Gemini-Compatible，生成与 AI 编辑均支持）
 - **PNG 嵌入** — 头像 + JSON 元数据嵌入同一张 PNG，SillyTavern 可直接导入
 - **有效期直链** — 使用私有 Vercel Blob 存储，生成带过期时间的签名分享链接
 - **本地历史** — 浏览器缓存最近 30 张卡片，可恢复和管理

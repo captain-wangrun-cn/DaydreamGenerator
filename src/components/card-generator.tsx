@@ -4,9 +4,9 @@ import { useEffect, useMemo, useRef, useState, useTransition } from "react";
 import { createEmptyCard, isShareableCard, normalizeCard, type CharacterCardV2 } from "@/lib/card-schema";
 import { WrisAuthBadge } from "@/components/wris-auth-badge";
 import { copy, isUiLanguage, languageOptions, uiLocale, type AppStrings } from "@/lib/i18n";
-import { LlmRequestError, sendLlmTurn, makeLocalDraft, unsupportedMediaWarning } from "@/lib/llm/providers";
+import { isGeminiProvider, LlmRequestError, sendLlmTurn, makeLocalDraft, unsupportedMediaWarning } from "@/lib/llm/providers";
 import type { AskQuestion, CardMode, ChatMessage, LlmConfig, LlmProgressEvent, LlmTurnResult, MediaAttachment, ProviderId, UiLanguage } from "@/lib/llm/types";
-import { filesToAttachments, clearMediaStore, loadMediaFromStore, saveMediaToStore } from "@/lib/media";
+import { filesToAttachments, clearMediaStore, loadMediaFromStore, saveMediaToStore, TEXT_FILE_ACCEPT, VIDEO_FILE_ACCEPT } from "@/lib/media";
 import { embedCardInPngDataUrl } from "@/lib/png-card";
 
 const CONFIG_STORAGE_KEY = "daydream-generator.llm-config.v1";
@@ -26,6 +26,11 @@ const providerDefaults: Record<ProviderId, { model: string; baseUrl: string; lab
     label: "Gemini",
     model: "gemini-2.5-flash",
     baseUrl: "https://generativelanguage.googleapis.com/v1beta"
+  },
+  "gemini-compatible": {
+    label: "Gemini-Compatible",
+    model: "gemini-2.5-flash",
+    baseUrl: "http://localhost:8000/v1beta"
   },
   anthropic: {
     label: "Anthropic",
@@ -238,9 +243,16 @@ export function CardGenerator() {
   const [editPendingCard, setEditPendingCard] = useState<CharacterCardV2 | null>(null);
   const [editMedia, setEditMedia] = useState<MediaAttachment[]>([]);
 
+  const geminiMode = isGeminiProvider(config.provider);
   const firstReferenceVideo = useMemo(() => referenceMedia.find((item) => item.kind === "video"), [referenceMedia]);
   const providerMedia = useMemo(() => filterMediaForProvider(config.provider, referenceMedia), [config.provider, referenceMedia]);
-  const providerWarning = unsupportedMediaWarning(config.provider, providerMedia);
+  const providerWarning = unsupportedMediaWarning(config.provider, referenceMedia);
+  const referenceAccept = geminiMode
+    ? `image/*,${VIDEO_FILE_ACCEPT},${TEXT_FILE_ACCEPT}`
+    : `image/*,${TEXT_FILE_ACCEPT}`;
+  const editAccept = geminiMode
+    ? `image/*,${VIDEO_FILE_ACCEPT},${TEXT_FILE_ACCEPT}`
+    : TEXT_FILE_ACCEPT;
   const activeQuestion = interview?.questions[interview.currentIndex];
   const activeAnswer = interview ? interview.answers[interview.currentIndex] ?? "" : "";
 
@@ -352,7 +364,11 @@ export function CardGenerator() {
   // wris 通道不需要用户 Key；其余 Provider 以 apiKey 是否填写为准
   const hasCredential = config.provider === "wris" || Boolean(config.apiKey.trim());
 
-  function updateConfig(patch: Partial<LlmConfig>) {    setConfig((current) => {
+  function updateConfig(patch: Partial<LlmConfig>) {
+    if (patch.provider) {
+      setAvailableModels(null);
+    }
+    setConfig((current) => {
       const next = {
         ...current,
         ...patch
@@ -388,8 +404,21 @@ export function CardGenerator() {
     setError("");
     try {
       const next = await filesToAttachments(files);
-      setReferenceMedia((current) => [...current, ...next]);
-      setStatus("参考素材已加入。图片和文本会随请求发送；视频只在 Gemini 下发送。");
+      const accepted = geminiMode ? next : next.filter((item) => item.kind !== "video");
+      const rejectedVideoCount = next.length - accepted.length;
+
+      if (accepted.length > 0) {
+        setReferenceMedia((current) => [...current, ...accepted]);
+        setStatus(
+          geminiMode
+            ? "参考素材已加入。图片、视频和文本会随 Gemini / Gemini-Compatible 请求发送。"
+            : "参考素材已加入。图片和文本会随请求发送；视频仅在 Gemini / Gemini-Compatible 下支持。"
+        );
+      }
+
+      if (rejectedVideoCount > 0) {
+        setError(t.videoGeminiOnlyError);
+      }
     } catch (uploadError) {
       setError(uploadError instanceof Error ? uploadError.message : "参考素材读取失败。");
     }
@@ -402,13 +431,16 @@ export function CardGenerator() {
 
     setEditError("");
     try {
-      const next = (await filesToAttachments(files)).filter((item) => item.kind === "text");
+      const loaded = await filesToAttachments(files);
+      const next = geminiMode
+        ? loaded
+        : loaded.filter((item) => item.kind === "text");
       if (next.length === 0) {
-        throw new Error("编辑素材只支持文本文件。");
+        throw new Error(geminiMode ? "未检测到支持的参考文件（图片 / 视频 / 文本）。" : "编辑素材只支持文本文件（Gemini / Gemini-Compatible 模式下支持图片和视频）。");
       }
       setEditMedia((current) => [...current, ...next]);
     } catch (uploadError) {
-      setEditError(uploadError instanceof Error ? uploadError.message : "文本文件读取失败。");
+      setEditError(uploadError instanceof Error ? uploadError.message : "参考素材读取失败。");
     }
   }
 
@@ -815,7 +847,7 @@ export function CardGenerator() {
       language,
       answers: "",
       messages: editMessagesWithInstruction,
-      media: editMedia,
+      media: filterMediaForProvider(config.provider, editMedia),
       currentCard: currentEditCard,
       skipInterview: true
     };
@@ -1351,7 +1383,7 @@ export function CardGenerator() {
               <input value={config.model} onChange={(event) => updateConfig({ model: event.target.value })} />
             </label>
 
-            {(config.provider === "openai" || config.provider === "openai-compatible") && (
+            {(config.provider === "openai" || config.provider === "openai-compatible" || config.provider === "gemini" || config.provider === "gemini-compatible") && (
               <>
                 <div className="inline-row">
                   <button
@@ -1389,7 +1421,14 @@ export function CardGenerator() {
 
             <label className="field">
               <span>Base URL</span>
-              <input value={config.baseUrl ?? ""} onChange={(event) => updateConfig({ baseUrl: event.target.value })} />
+              <input
+                value={config.baseUrl ?? ""}
+                placeholder={config.provider === "gemini-compatible" ? "https://your-proxy.example.com/v1beta" : undefined}
+                onChange={(event) => updateConfig({ baseUrl: event.target.value })}
+              />
+              {config.provider === "gemini-compatible" && (
+                <span className="hint">{t.geminiBaseUrlHint}</span>
+              )}
             </label>
 
             <label className="field">
@@ -1496,10 +1535,16 @@ export function CardGenerator() {
             </label>
 
             <label className="field drop-zone">
-              <span>{t.referenceLabel}</span>
-              <input multiple accept="image/*,video/*,.txt,.md,.markdown,.json,.yaml,.yml,.xml,.html,.css,.js,.ts,.tsx,.jsx,.csv,.log" type="file" onChange={(event) => handleReferenceUpload(event.target.files)} />
-              <span className="hint">{t.referenceHint}</span>
+              <span>{geminiMode ? t.referenceLabel : t.referenceLabelNoVideo}</span>
+              <input multiple accept={referenceAccept} type="file" onChange={(event) => handleReferenceUpload(event.target.files)} />
+              <span className="hint">{geminiMode ? t.referenceHint : t.referenceHintNoVideo}</span>
             </label>
+
+            {providerWarning && (
+              <div className="status-card warning">
+                <p className="status-line">{providerWarning}</p>
+              </div>
+            )}
 
             {referenceMedia.length > 0 && (
               <div className="media-list">
@@ -1899,7 +1944,7 @@ export function CardGenerator() {
                   <button className="button ghost" type="button" onClick={() => restoreHistoryItem(item)}>
                     {t.restore}
                   </button>
-                  {config.apiKey.trim() && (
+                  {hasCredential && (
                     <button className="button ghost" type="button" onClick={() => {
                       restoreHistoryItem(item);
                       openEditModal();
@@ -1967,15 +2012,15 @@ export function CardGenerator() {
             </label>
 
             <label className="field drop-zone">
-              <span>{t.editReferenceLabel}</span>
+              <span>{geminiMode ? t.editReferenceLabelGemini : t.editReferenceLabel}</span>
               <input
                 multiple
-                accept=".txt,.md,.markdown,.json,.yaml,.yml,.xml,.html,.css,.js,.ts,.tsx,.jsx,.csv,.log"
+                accept={editAccept}
                 type="file"
                 disabled={isEditing}
                 onChange={(event) => handleEditMediaUpload(event.target.files)}
               />
-              <span className="hint">{t.editReferenceHint}</span>
+              <span className="hint">{geminiMode ? t.editReferenceHintGemini : t.editReferenceHint}</span>
             </label>
 
             {editMedia.length > 0 && (
@@ -1983,7 +2028,13 @@ export function CardGenerator() {
                 {editMedia.map((item) => (
                   <div className="media-item" key={item.id}>
                     <div className="media-thumb">
-                      <span className="media-file-icon" aria-hidden="true">TXT</span>
+                      {item.kind === "image" ? (
+                        <img src={item.dataUrl} alt={item.name} />
+                      ) : item.kind === "video" ? (
+                        <video src={item.dataUrl} muted playsInline />
+                      ) : (
+                        <span className="media-file-icon" aria-hidden="true">TXT</span>
+                      )}
                     </div>
                     <div>
                       <p className="media-title">{item.name}</p>
@@ -2059,7 +2110,7 @@ export function CardGenerator() {
 }
 
 function filterMediaForProvider(provider: ProviderId, media: MediaAttachment[]): MediaAttachment[] {
-  if (provider === "gemini") {
+  if (isGeminiProvider(provider)) {
     return media;
   }
 

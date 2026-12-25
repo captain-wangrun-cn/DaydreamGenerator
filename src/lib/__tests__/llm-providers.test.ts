@@ -1,9 +1,11 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { buildProviderPayload, enforceInterviewBeforeSubmit, makeLocalDraft, sendLlmTurn } from "@/lib/llm/providers";
+import { buildProviderPayload, enforceInterviewBeforeSubmit, isGeminiProvider, makeLocalDraft, sendLlmTurn, unsupportedMediaWarning } from "@/lib/llm/providers";
 import { buildEditUserPrompt, buildUserPrompt, editorSystemPrompt } from "@/lib/llm/prompt";
 import { openAiEditorTools } from "@/lib/llm/tools";
-import type { LlmTurnRequest } from "@/lib/llm/types";
+import { detectMediaKind } from "@/lib/media";
+import type { LlmTurnRequest, MediaAttachment } from "@/lib/llm/types";
 import { normalizeCard } from "@/lib/card-schema";
+import { POST as listModelsPost } from "@/app/api/models/route";
 
 const baseRequest: LlmTurnRequest = {
   config: {
@@ -345,5 +347,193 @@ describe("search round guardrails", () => {
     expect(seenToolSets[1]).not.toContain("web_search");
     expect(seenToolSets[1]).toContain("web_fetch");
     expect(result.action).toBe("ask_user");
+  });
+});
+
+describe("Gemini-compatible provider and video media", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  const sampleImage: MediaAttachment = {
+    id: "img-1",
+    name: "scene.png",
+    mimeType: "image/png",
+    kind: "image",
+    dataUrl: "data:image/png;base64,aW1hZ2U=",
+    size: 1024
+  };
+
+  const sampleVideo: MediaAttachment = {
+    id: "vid-1",
+    name: "clip.mp4",
+    mimeType: "video/mp4",
+    kind: "video",
+    dataUrl: "data:video/mp4;base64,dmlkZW8=",
+    size: 2 * 1024 * 1024
+  };
+
+  const sampleText: MediaAttachment = {
+    id: "txt-1",
+    name: "lore.md",
+    mimeType: "text/markdown",
+    kind: "text",
+    dataUrl: `data:text/markdown;base64,${Buffer.from("世界观设定").toString("base64")}`,
+    size: 128
+  };
+
+  it("identifies gemini and gemini-compatible providers", () => {
+    expect(isGeminiProvider("gemini")).toBe(true);
+    expect(isGeminiProvider("gemini-compatible")).toBe(true);
+    expect(isGeminiProvider("openai")).toBe(false);
+    expect(isGeminiProvider("openai-compatible")).toBe(false);
+    expect(isGeminiProvider("anthropic")).toBe(false);
+    expect(isGeminiProvider("wris")).toBe(false);
+  });
+
+  it("builds a custom Gemini-compatible payload and normalizes baseUrl and model prefix", () => {
+    const payload = buildProviderPayload({
+      ...baseRequest,
+      config: {
+        provider: "gemini-compatible",
+        apiKey: "gem-test-key",
+        model: "models/gemini-2.5-flash",
+        baseUrl: "https://proxy.example.com/v1beta/models/"
+      },
+      media: [sampleImage, sampleVideo, sampleText]
+    });
+
+    expect(payload.url).toBe("https://proxy.example.com/v1beta/models/gemini-2.5-flash:generateContent?key=gem-test-key");
+    const headers = payload.init.headers as Record<string, string>;
+    expect(headers["x-goog-api-key"]).toBe("gem-test-key");
+
+    const body = JSON.parse(payload.init.body as string);
+    const parts = body.contents[0].parts as Array<{ text?: string; inlineData?: { mimeType: string; data: string } }>;
+    expect(parts).toHaveLength(3);
+    expect(parts[0].text).toContain("世界观设定");
+    expect(parts[1].inlineData).toEqual({ mimeType: "image/png", data: "aW1hZ2U=" });
+    expect(parts[2].inlineData).toEqual({ mimeType: "video/mp4", data: "dmlkZW8=" });
+  });
+
+  it("requires baseUrl for gemini-compatible provider", () => {
+    expect(() => buildProviderPayload({
+      ...baseRequest,
+      config: {
+        provider: "gemini-compatible",
+        apiKey: "gem-test-key",
+        model: "gemini-2.5-flash",
+        baseUrl: ""
+      }
+    })).toThrow("Gemini-compatible providers need a base URL.");
+  });
+
+  it("sends image and video inlineData in Gemini edit mode and disables search tools when requested", () => {
+    const testCard = normalizeCard({ name: "星港店主", description: "会在凌晨开门的旧星港店主。" }, "character");
+    const payload = buildProviderPayload({
+      ...baseRequest,
+      config: {
+        provider: "gemini-compatible",
+        apiKey: "gem-test-key",
+        model: "gemini-2.5-pro",
+        baseUrl: "https://proxy.example.com/v1beta"
+      },
+      media: [sampleImage, sampleVideo, sampleText],
+      currentCard: testCard,
+      skipInterview: true
+    }, { disableSearch: true });
+
+    const body = JSON.parse(payload.init.body as string);
+    const parts = body.contents[0].parts as Array<{ text?: string; inlineData?: { mimeType: string; data: string } }>;
+    expect(parts).toHaveLength(3);
+    expect(parts[1].inlineData?.mimeType).toBe("image/png");
+    expect(parts[2].inlineData?.mimeType).toBe("video/mp4");
+
+    const toolNames = (body.tools[0].functionDeclarations as Array<{ name: string }>).map((t) => t.name);
+    expect(toolNames).toEqual(["submit_card"]);
+  });
+
+  it("parses stringified functionCall args and reports blocked Gemini responses clearly", () => {
+    const payload = buildProviderPayload({
+      ...baseRequest,
+      config: {
+        provider: "gemini-compatible",
+        apiKey: "gem-test-key",
+        model: "gemini-2.5-flash",
+        baseUrl: "https://proxy.example.com/v1beta"
+      }
+    });
+
+    const parsed = payload.parser({
+      candidates: [{
+        content: {
+          parts: [{
+            functionCall: {
+              name: "ask_user",
+              args: JSON.stringify({
+                questions: [{
+                  question: "角色说话更偏哪种语气？",
+                  options: [{ label: "冷静" }, { label: "毒舌" }, { label: "温柔" }]
+                }]
+              })
+            }
+          }]
+        }
+      }]
+    }, "character");
+
+    expect(parsed.action).toBe("ask_user");
+
+    expect(() => payload.parser({
+      promptFeedback: { blockReason: "SAFETY" }
+    }, "character")).toThrow("SAFETY");
+  });
+
+  it("warns about videos only for non-Gemini providers or oversized inline videos", () => {
+    expect(unsupportedMediaWarning("gemini", [sampleVideo])).toBeNull();
+    expect(unsupportedMediaWarning("gemini-compatible", [sampleVideo])).toBeNull();
+    expect(unsupportedMediaWarning("openai", [sampleVideo])).toContain("Gemini / Gemini-Compatible");
+    expect(unsupportedMediaWarning("wris", [sampleVideo])).toContain("Gemini / Gemini-Compatible");
+    expect(unsupportedMediaWarning("gemini-compatible", [{ ...sampleVideo, size: 16 * 1024 * 1024 }])).toContain("inlineData");
+  });
+
+  it("detects video files by extension when browser MIME type is empty or generic", () => {
+    expect(detectMediaKind("", "demo.mkv")).toBe("video");
+    expect(detectMediaKind("application/octet-stream", "clip.MOV")).toBe("video");
+    expect(detectMediaKind("video/webm", "clip.webm")).toBe("video");
+    expect(detectMediaKind("", "notes.md")).toBe("text");
+  });
+
+  it("lists Gemini-compatible models via /api/models", async () => {
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+      new Response(JSON.stringify({
+        models: [
+          { name: "models/gemini-2.5-pro", supportedGenerationMethods: ["generateContent"] },
+          { name: "models/text-embedding-004", supportedGenerationMethods: ["embedContent"] },
+          { name: "models/gemini-2.5-flash", supportedGenerationMethods: ["generateContent", "streamGenerateContent"] }
+        ]
+      }), { status: 200, headers: { "Content-Type": "application/json" } })
+    );
+
+    const req = new Request("http://localhost/api/models", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        provider: "gemini-compatible",
+        apiKey: "gem-test-key",
+        baseUrl: "https://proxy.example.com/v1beta/"
+      })
+    });
+
+    const res = await listModelsPost(req);
+    const json = await res.json() as { models: string[] };
+
+    expect(res.status).toBe(200);
+    expect(json.models).toEqual(["gemini-2.5-flash", "gemini-2.5-pro"]);
+    expect(fetchMock).toHaveBeenCalledWith(
+      "https://proxy.example.com/v1beta/models?key=gem-test-key",
+      expect.objectContaining({
+        headers: expect.objectContaining({ "x-goog-api-key": "gem-test-key" })
+      })
+    );
   });
 });

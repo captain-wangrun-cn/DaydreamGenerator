@@ -2,9 +2,13 @@ import type { MediaAttachment, MediaKind } from "@/lib/llm/types";
 
 export const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
 export const MAX_VIDEO_BYTES = 24 * 1024 * 1024;
+export const INLINE_VIDEO_WARN_BYTES = 15 * 1024 * 1024;
 export const MAX_TEXT_BYTES = 512 * 1024;
 export const MAX_TEXT_CHARS = 12000;
 export const SHARE_MAX_BYTES = 16 * 1024 * 1024;
+
+export const TEXT_FILE_ACCEPT = ".txt,.md,.markdown,.json,.yaml,.yml,.xml,.html,.css,.js,.ts,.tsx,.jsx,.csv,.log";
+export const VIDEO_FILE_ACCEPT = "video/*,.mp4,.webm,.mov,.mkv,.avi,.m4v,.3gp,.mpg,.mpeg,.wmv,.flv";
 
 export function dataUrlToBase64(dataUrl: string): string {
   const comma = dataUrl.indexOf(",");
@@ -50,7 +54,7 @@ export async function filesToAttachments(files: FileList | File[]): Promise<Medi
     attachments.push({
       id: crypto.randomUUID(),
       name: file.name,
-      mimeType: file.type || defaultMimeForKind(kind),
+      mimeType: resolveMediaMimeType(file.type, file.name, kind),
       kind,
       dataUrl: await fileToDataUrl(file),
       size: file.size
@@ -61,19 +65,53 @@ export async function filesToAttachments(files: FileList | File[]): Promise<Medi
 }
 
 export function detectMediaKind(mimeType: string, fileName = ""): MediaKind | null {
-  if (mimeType.startsWith("image/")) {
+  const normalizedMime = mimeType.trim().toLowerCase();
+  if (normalizedMime.startsWith("image/")) {
     return "image";
   }
-  if (mimeType.startsWith("video/")) {
+  if (normalizedMime.startsWith("video/")) {
     return "video";
   }
-  if (mimeType.startsWith("text/") || mimeType === "application/json" || mimeType === "application/xml") {
+  if (normalizedMime.startsWith("text/") || normalizedMime === "application/json" || normalizedMime === "application/xml") {
     return "text";
+  }
+  if (VIDEO_EXTENSIONS.test(fileName)) {
+    return "video";
   }
   return TEXT_EXTENSIONS.test(fileName) ? "text" : null;
 }
 
 const TEXT_EXTENSIONS = /\.(txt|md|markdown|json|ya?ml|xml|html?|css|js|ts|tsx|jsx|csv|log)$/i;
+const VIDEO_EXTENSIONS = /\.(mp4|m4v|webm|mov|mkv|avi|3gp|mpeg|mpg|wmv|flv)$/i;
+
+const VIDEO_MIME_BY_EXTENSION: Record<string, string> = {
+  mp4: "video/mp4",
+  m4v: "video/mp4",
+  webm: "video/webm",
+  mov: "video/quicktime",
+  mkv: "video/x-matroska",
+  avi: "video/x-msvideo",
+  "3gp": "video/3gpp",
+  mpeg: "video/mpeg",
+  mpg: "video/mpeg",
+  wmv: "video/x-ms-wmv",
+  flv: "video/x-flv"
+};
+
+function resolveMediaMimeType(mimeType: string, fileName: string, kind: MediaKind): string {
+  const trimmed = mimeType.trim();
+  if (trimmed && trimmed.toLowerCase() !== "application/octet-stream") {
+    return trimmed;
+  }
+  if (kind === "video") {
+    const ext = fileName.split(".").pop()?.toLowerCase() ?? "";
+    if (ext && VIDEO_MIME_BY_EXTENSION[ext]) {
+      return VIDEO_MIME_BY_EXTENSION[ext];
+    }
+    return "video/mp4";
+  }
+  return defaultMimeForKind(kind);
+}
 
 function defaultMimeForKind(kind: MediaKind): string {
   if (kind === "image") return "image/png";

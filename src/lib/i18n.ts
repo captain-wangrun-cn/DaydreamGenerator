@@ -28,9 +28,15 @@ export type AppStrings = {
   promptLabel: string;
   promptPlaceholder: string;
   referenceLabel: string;
+  referenceLabelNoVideo: string;
   referenceHint: string;
+  referenceHintNoVideo: string;
   editReferenceLabel: string;
   editReferenceHint: string;
+  editReferenceLabelGemini: string;
+  editReferenceHintGemini: string;
+  geminiBaseUrlHint: string;
+  videoGeminiOnlyError: string;
   videoFrameHint: string;
   captureFrame: string;
   remove: string;
@@ -143,7 +149,7 @@ export const copy: Record<UiLanguage, AppStrings> = {
     themeLabel: "切换主题：自动 / 浅色 / 深色",
     tavilyLabel: "Tavily API Key（可选，启用搜索）",
     tavilyPlaceholder: "tvly-... · 服务端已配置则无需填写",
-    providerWarningDefault: "参考图片会作为多模态输入发送；参考视频仅 Gemini 模式发送。头像不会发送给 LLM。",
+    providerWarningDefault: "参考图片会作为多模态输入发送；参考视频仅 Gemini / Gemini-Compatible 模式发送。头像不会发送给 LLM。",
     directInfoTitle: "直连优先，代理兜底。",
     directInfoBody: "API key 只有点击保存连接时才进入浏览器缓存；CORS 或上传限制导致直连失败时，才会把本次 key 临时发给后端转发。",
     searchInfoTitle: "网络搜索。",
@@ -155,9 +161,15 @@ export const copy: Record<UiLanguage, AppStrings> = {
     promptLabel: "自由描述",
     promptPlaceholder: "例如：参考截图里是一个 X 帖子的暧昧吵架场景，我想让 AI 扮演发帖人，继续和我对话。",
     referenceLabel: "参考素材：截图 / 图片 / 视频 / 文本文件",
-    referenceHint: "参考素材用于让 LLM 理解场景和人物关系。图片 8MB，视频 24MB，文本 512KB；视频仅 Gemini 会读取，文本文件会直接嵌入提示词。",
+    referenceLabelNoVideo: "参考素材：截图 / 图片 / 文本文件",
+    referenceHint: "参考素材用于让 LLM 理解场景和人物关系。图片 8MB，视频 24MB（Gemini / Gemini-Compatible 支持，建议直连且小于 15MB），文本 512KB；文本文件会直接嵌入提示词。",
+    referenceHintNoVideo: "参考素材用于让 LLM 理解场景和人物关系。图片 8MB，文本 512KB（切换到 Gemini / Gemini-Compatible 模式可上传视频）；文本文件会直接嵌入提示词。",
     editReferenceLabel: "参考文本文件：可选",
     editReferenceHint: "上传设定文档、角色资料或聊天记录等文本文件，编辑时一并交给 LLM 参考。",
+    editReferenceLabelGemini: "参考素材（图片 / 视频 / 文本）：可选",
+    editReferenceHintGemini: "Gemini / Gemini-Compatible 编辑模式下可同时附带参考图片、视频和文本文件。",
+    geminiBaseUrlHint: "填写兼容 Gemini REST 的根地址（如 https://your-proxy.example.com/v1beta），请求会自动拼接 /models/{model}:generateContent。",
+    videoGeminiOnlyError: "视频上传仅在 Gemini / Gemini-Compatible 模式下支持。",
     videoFrameHint: "如果参考视频里有适合的画面，也可以播放到某一帧并截为卡片头像。",
     captureFrame: "截取当前帧为头像",
     remove: "移除",
@@ -262,7 +274,7 @@ export const copy: Record<UiLanguage, AppStrings> = {
     themeLabel: "Switch theme: auto / light / dark",
     tavilyLabel: "Tavily API Key (optional, enables search)",
     tavilyPlaceholder: "tvly-... · leave blank if configured on the server",
-    providerWarningDefault: "Reference images are sent as multimodal input. Reference videos are sent only with Gemini. Avatars are never sent to the LLM.",
+    providerWarningDefault: "Reference images are sent as multimodal input. Reference videos are sent only with Gemini / Gemini-Compatible. Avatars are never sent to the LLM.",
     directInfoTitle: "Direct first, proxy fallback.",
     directInfoBody: "The API key is cached in the browser only when you save connection settings. If CORS or upload limits block direct calls, this key is sent temporarily through the backend proxy for that request.",
     searchInfoTitle: "Web search.",
@@ -274,9 +286,15 @@ export const copy: Record<UiLanguage, AppStrings> = {
     promptLabel: "Freeform description",
     promptPlaceholder: "Example: the screenshot is a tense flirtatious argument. I want the AI to roleplay as the poster and continue with me.",
     referenceLabel: "References: screenshots / images / videos / text files",
-    referenceHint: "References help the LLM understand scene and relationships. Images 8MB, videos 24MB, text files 512KB; videos are sent only with Gemini, text files are embedded in the prompt.",
+    referenceLabelNoVideo: "References: screenshots / images / text files",
+    referenceHint: "References help the LLM understand scene and relationships. Images 8MB, videos 24MB (Gemini / Gemini-Compatible only; direct mode and under 15MB recommended), text files 512KB; text files are embedded in the prompt.",
+    referenceHintNoVideo: "References help the LLM understand scene and relationships. Images 8MB, text files 512KB (switch to Gemini / Gemini-Compatible to upload videos); text files are embedded in the prompt.",
     editReferenceLabel: "Reference text files: optional",
     editReferenceHint: "Upload setting docs, character notes, or chat logs to give the LLM context while editing.",
+    editReferenceLabelGemini: "References (images / videos / text): optional",
+    editReferenceHintGemini: "In Gemini / Gemini-Compatible edit mode, you can attach reference images, videos, and text files.",
+    geminiBaseUrlHint: "Enter a Gemini REST-compatible base URL (e.g. https://your-proxy.example.com/v1beta). /models/{model}:generateContent is appended automatically.",
+    videoGeminiOnlyError: "Video upload is only supported in Gemini / Gemini-Compatible mode.",
     videoFrameHint: "If a video has a good frame, play to that moment and capture it as the card avatar.",
     captureFrame: "Capture current frame",
     remove: "Remove",
@@ -381,7 +399,7 @@ export const copy: Record<UiLanguage, AppStrings> = {
     themeLabel: "テーマ切替：自動 / ライト / ダーク",
     tavilyLabel: "Tavily API Key（任意、検索を有効化）",
     tavilyPlaceholder: "tvly-... · サーバー設定済みなら空欄で可",
-    providerWarningDefault: "参考画像はマルチモーダル入力として送信されます。参考動画は Gemini のみ送信します。头像は LLM に送信しません。",
+    providerWarningDefault: "参考画像はマルチモーダル入力として送信されます。参考動画は Gemini / Gemini-Compatible のみ送信します。头像は LLM に送信しません。",
     directInfoTitle: "直結優先、プロキシで補助。",
     directInfoBody: "API key は接続設定を保存した時だけブラウザに保存されます。CORS やアップロード制限で直結できない場合のみ、そのリクエストで一時的にバックエンドへ送ります。",
     searchInfoTitle: "Web 検索。",
@@ -393,9 +411,15 @@ export const copy: Record<UiLanguage, AppStrings> = {
     promptLabel: "自由記述",
     promptPlaceholder: "例：スクショは少し甘く緊張感のある口論です。AI には投稿者として続きを演じてほしい。",
     referenceLabel: "参考素材：スクショ / 画像 / 動画 / テキストファイル",
-    referenceHint: "参考素材は場面や関係性の理解に使います。画像 8MB、動画 24MB、テキスト 512KB。動画は Gemini のみ送信し、テキストファイルはプロンプトに埋め込みます。",
+    referenceLabelNoVideo: "参考素材：スクショ / 画像 / テキストファイル",
+    referenceHint: "参考素材は場面や関係性の理解に使います。画像 8MB、動画 24MB（Gemini / Gemini-Compatible のみ、直結・15MB 未満推奨）、テキスト 512KB。テキストファイルはプロンプトに埋め込みます。",
+    referenceHintNoVideo: "参考素材は場面や関係性の理解に使います。画像 8MB、テキスト 512KB（Gemini / Gemini-Compatible に切り替えると動画をアップロード可能）。テキストファイルはプロンプトに埋め込みます。",
     editReferenceLabel: "参考テキストファイル：任意",
     editReferenceHint: "設定資料やキャラクター情報、チャットログなどのテキストファイルをアップロードすると、編集時に LLM へ渡します。",
+    editReferenceLabelGemini: "参考素材（画像 / 動画 / テキスト）：任意",
+    editReferenceHintGemini: "Gemini / Gemini-Compatible 編集モードでは画像・動画・テキストファイルを添付できます。",
+    geminiBaseUrlHint: "Gemini REST 互換のベース URL（例：https://your-proxy.example.com/v1beta）を入力してください。/models/{model}:generateContent が自動で付与されます。",
+    videoGeminiOnlyError: "動画のアップロードは Gemini / Gemini-Compatible モードでのみサポートされています。",
     videoFrameHint: "参考動画に良い場面があれば、そのフレームをカード头像として切り出せます。",
     captureFrame: "現在フレームを头像にする",
     remove: "削除",

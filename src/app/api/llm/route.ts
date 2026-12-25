@@ -8,7 +8,7 @@ export const runtime = "nodejs";
 
 const requestSchema = z.object({
   config: z.object({
-    provider: z.enum(["openai", "gemini", "anthropic", "openai-compatible", "wris"]),
+    provider: z.enum(["openai", "gemini", "gemini-compatible", "anthropic", "openai-compatible", "wris"]),
     // wris 账户通道不需要 Key（走 api.wris.me 中转，服务端注入会话 Cookie）
     apiKey: z.string().default(""),
     model: z.string().min(1),

@@ -1,5 +1,5 @@
 import { normalizeCard, type CardKind } from "@/lib/card-schema";
-import { dataUrlToBase64 } from "@/lib/media";
+import { dataUrlToBase64, INLINE_VIDEO_WARN_BYTES } from "@/lib/media";
 import { buildUserPrompt, buildEditUserPrompt, editorSystemPrompt, generatorSystemPrompt, getEditorFallbackJsonInstruction, getFallbackJsonInstruction } from "@/lib/llm/prompt";
 import { anthropicTools, anthropicEditorTools, geminiTools, geminiEditorTools, openAiTools, openAiEditorTools } from "@/lib/llm/tools";
 import { parseFallbackJson, parseLooseJson, parseToolResult } from "@/lib/llm/parse";
@@ -34,6 +34,12 @@ export class LlmRequestError extends Error {
   }
 }
 
+const GEMINI_OFFICIAL_BASE_URL = "https://generativelanguage.googleapis.com/v1beta";
+
+export function isGeminiProvider(provider: string): boolean {
+  return provider === "gemini" || provider === "gemini-compatible";
+}
+
 export function buildProviderPayload(request: LlmTurnRequest, ctx?: ProviderCallContext): ProviderPayload {
   if (request.skipInterview) {
     return buildEditProviderPayload(request, ctx);
@@ -46,7 +52,9 @@ export function buildProviderPayload(request: LlmTurnRequest, ctx?: ProviderCall
     case "anthropic":
       return buildAnthropicPayload(request, ctx);
     case "gemini":
-      return buildGeminiPayload(request, ctx);
+      return buildGeminiPayload(request, GEMINI_OFFICIAL_BASE_URL, false, ctx);
+    case "gemini-compatible":
+      return buildGeminiPayload(request, request.config.baseUrl, false, ctx);
     case "wris":
       return buildWrisPayload(request, false, ctx);
     default:
@@ -397,7 +405,9 @@ function buildEditProviderPayload(request: LlmTurnRequest, ctx?: ProviderCallCon
     case "anthropic":
       return buildEditAnthropicPayload(request, ctx);
     case "gemini":
-      return buildEditGeminiPayload(request, ctx);
+      return buildGeminiPayload(request, GEMINI_OFFICIAL_BASE_URL, true, ctx);
+    case "gemini-compatible":
+      return buildGeminiPayload(request, request.config.baseUrl, true, ctx);
     case "wris":
       return buildWrisPayload(request, true, ctx);
     default:
@@ -543,53 +553,6 @@ function buildEditAnthropicPayload(request: LlmTurnRequest, ctx?: ProviderCallCo
   };
 }
 
-function buildEditGeminiPayload(request: LlmTurnRequest, ctx?: ProviderCallContext): ProviderPayload {
-  const baseUrl = normalizeBaseUrl(request.config.baseUrl || "https://generativelanguage.googleapis.com/v1beta");
-  const searchOptions = { disableSearch: ctx?.disableSearch, disableWebSearch: ctx?.disableWebSearch };
-  const prompt = `${editorSystemPrompt(searchOptions)}\n\n${getEditorFallbackJsonInstruction(searchOptions)}\n\n${buildEditUserPrompt(request)}`;
-  const parts: unknown[] = [
-    {
-      text: prompt
-    }
-  ];
-
-  const body: Record<string, unknown> = {
-    contents: [
-      {
-        role: "user",
-        parts
-      }
-    ],
-    generationConfig: {
-      temperature: 0.8
-    }
-  };
-
-  if (request.config.useTools !== false) {
-    body.tools = geminiEditorTools(searchOptions);
-  } else {
-    body.generationConfig = {
-      temperature: 0.8,
-      responseMimeType: "application/json"
-    };
-  }
-
-  const model = encodeURIComponent(request.config.model);
-  const separator = baseUrl.includes("?") ? "&" : "?";
-
-  return {
-    url: `${baseUrl}/models/${model}:generateContent${separator}key=${encodeURIComponent(request.config.apiKey)}`,
-    init: {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json"
-      },
-      body: JSON.stringify(body)
-    },
-    parser: parseGeminiResponse
-  };
-}
-
 function buildOpenAiPayload(request: LlmTurnRequest, defaultBaseUrl?: string, ctx?: ProviderCallContext): ProviderPayload {
   const baseUrl = normalizeBaseUrl(request.config.baseUrl || defaultBaseUrl);
   if (!baseUrl) {
@@ -662,20 +625,35 @@ function buildAnthropicPayload(request: LlmTurnRequest, ctx?: ProviderCallContex
   };
 }
 
-function buildGeminiPayload(request: LlmTurnRequest, ctx?: ProviderCallContext): ProviderPayload {
-  const baseUrl = normalizeBaseUrl(request.config.baseUrl || "https://generativelanguage.googleapis.com/v1beta");
+function buildGeminiPayload(
+  request: LlmTurnRequest,
+  defaultBaseUrl: string | undefined,
+  edit: boolean,
+  ctx?: ProviderCallContext
+): ProviderPayload {
+  const baseUrl = normalizeGeminiBaseUrl(request.config.baseUrl || defaultBaseUrl);
+  if (!baseUrl) {
+    throw new Error("Gemini-compatible providers need a base URL.");
+  }
+
   const searchOptions = { disableSearch: ctx?.disableSearch, disableWebSearch: ctx?.disableWebSearch };
-  const prompt = `${generatorSystemPrompt(request.mode, searchOptions)}\n\n${getFallbackJsonInstruction(searchOptions)}\n\n${buildUserPrompt(request)}`;
+  const prompt = edit
+    ? `${editorSystemPrompt(searchOptions)}\n\n${getEditorFallbackJsonInstruction(searchOptions)}\n\n${buildEditUserPrompt(request)}`
+    : `${generatorSystemPrompt(request.mode, searchOptions)}\n\n${getFallbackJsonInstruction(searchOptions)}\n\n${buildUserPrompt(request)}`;
+
+  // 文本文件已通过 prompt 嵌入，仅把图片和视频作为 inlineData 发送
   const parts: unknown[] = [
     {
       text: prompt
     },
-    ...request.media.map((item) => ({
-      inlineData: {
-        mimeType: item.mimeType,
-        data: dataUrlToBase64(item.dataUrl)
-      }
-    }))
+    ...request.media
+      .filter((item) => item.kind === "image" || item.kind === "video")
+      .map((item) => ({
+        inlineData: {
+          mimeType: item.mimeType,
+          data: dataUrlToBase64(item.dataUrl)
+        }
+      }))
   ];
 
   const body: Record<string, unknown> = {
@@ -691,7 +669,7 @@ function buildGeminiPayload(request: LlmTurnRequest, ctx?: ProviderCallContext):
   };
 
   if (request.config.useTools !== false) {
-    body.tools = geminiTools(request.mode, searchOptions);
+    body.tools = edit ? geminiEditorTools(searchOptions) : geminiTools(request.mode, searchOptions);
   } else {
     body.generationConfig = {
       temperature: 0.8,
@@ -699,16 +677,22 @@ function buildGeminiPayload(request: LlmTurnRequest, ctx?: ProviderCallContext):
     };
   }
 
-  const model = encodeURIComponent(request.config.model);
+  const modelName = request.config.model.trim().replace(/^models\//, "");
+  const model = encodeURIComponent(modelName);
   const separator = baseUrl.includes("?") ? "&" : "?";
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json"
+  };
+  // 服务端转发时额外携带 x-goog-api-key（浏览器直连只用 query key 避免触发严格代理 CORS header 拦截）
+  if (typeof window === "undefined" && request.config.apiKey) {
+    headers["x-goog-api-key"] = request.config.apiKey;
+  }
 
   return {
     url: `${baseUrl}/models/${model}:generateContent${separator}key=${encodeURIComponent(request.config.apiKey)}`,
     init: {
       method: "POST",
-      headers: {
-        "Content-Type": "application/json"
-      },
+      headers,
       body: JSON.stringify(body)
     },
     parser: parseGeminiResponse
@@ -770,7 +754,10 @@ function parseGeminiResponse(response: unknown, kind: CardKind): LlmTurnOrSearch
   if (isRecord(functionPart) && isRecord(functionPart.functionCall)) {
     const call = functionPart.functionCall;
     if (typeof call.name === "string") {
-      const parsed = parseToolResult(call.name, call.args, kind);
+      const args = typeof call.args === "string"
+        ? parseLooseJson(call.args)
+        : call.args;
+      const parsed = parseToolResult(call.name, args, kind);
       if (parsed) {
         return withThinking(parsed, thinking);
       }
@@ -782,6 +769,17 @@ function parseGeminiResponse(response: unknown, kind: CardKind): LlmTurnOrSearch
     .map((item) => String((item as { text: string }).text))
     .join("\n");
 
+  if (!text.trim()) {
+    const blockReason = getPath<string>(response, ["promptFeedback", "blockReason"]);
+    const finishReason = getPath<string>(response, ["candidates", 0, "finishReason"]);
+    if (blockReason) {
+      throw new Error(`Gemini 响应被拦截（${blockReason}）。`);
+    }
+    if (finishReason && finishReason !== "STOP") {
+      throw new Error(`Gemini 未返回有效内容（finishReason: ${finishReason}）。`);
+    }
+  }
+
   return withThinking(parseFallbackJson(text, kind), thinking);
 }
 
@@ -790,7 +788,11 @@ function normalizeBaseUrl(url?: string): string {
     return "";
   }
 
-  return url.replace(/\/+$/, "");
+  return url.trim().replace(/\/+$/, "");
+}
+
+function normalizeGeminiBaseUrl(url?: string): string {
+  return normalizeBaseUrl(url).replace(/\/models$/i, "");
 }
 
 function extractProviderError(value: unknown): string | null {
@@ -995,9 +997,18 @@ function localDraftFirstMessage(language: LlmTurnRequest["language"]): string {
 }
 
 export function unsupportedMediaWarning(provider: string, media: MediaAttachment[]): string | null {
-  const hasVideo = media.some((item) => item.kind === "video");
-  if (hasVideo && provider !== "gemini") {
-    return "视频素材仅 Gemini 模式会发送给 LLM；当前 Provider 会忽略视频，只保留文字描述。";
+  const videos = media.filter((item) => item.kind === "video");
+  if (videos.length === 0) {
+    return null;
+  }
+
+  if (!isGeminiProvider(provider)) {
+    return "视频素材仅 Gemini / Gemini-Compatible 模式会发送给 LLM；当前 Provider 会忽略视频，只保留文字描述。";
+  }
+
+  const largeVideo = videos.find((item) => item.size > INLINE_VIDEO_WARN_BYTES);
+  if (largeVideo) {
+    return `视频「${largeVideo.name}」（${(largeVideo.size / 1024 / 1024).toFixed(1)}MB）经 base64 编码后可能超过部分 Gemini 端点的 20MB inlineData 限制或代理体积限制；建议开启浏览器直连或压缩后再试。`;
   }
 
   return null;

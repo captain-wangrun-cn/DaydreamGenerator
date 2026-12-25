@@ -1,6 +1,6 @@
 import type { CharacterCardV2, CardKind } from "@/lib/card-schema";
 
-export type ProviderId = "openai" | "gemini" | "anthropic" | "openai-compatible" | "wris";
+export type ProviderId = "openai" | "gemini" | "gemini-compatible" | "anthropic" | "openai-compatible" | "wris";
 export type UiLanguage = "zh-CN" | "en-US" | "ja-JP";
 export type CardMode = "normal" | "story";
 
