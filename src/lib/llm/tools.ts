@@ -85,26 +85,83 @@ export function geminiTools(mode?: CardMode, options?: ToolFilterOptions) {
         {
           name: "web_search",
           description: "Search the web for information about a character, franchise, scenario, cultural reference, quotes, voice lines, catchphrases, or speaking style to improve card accuracy.",
-          parameters: webSearchParameters()
+          parameters: toGeminiSchema(webSearchParameters())
         },
         {
           name: "web_fetch",
           description: "Fetch and read the content of a specific URL as markdown text. Use after web_search to read detailed wiki pages, quote pages, or character profiles. Returns up to 2000 characters of page content.",
-          parameters: webFetchParameters()
+          parameters: toGeminiSchema(webFetchParameters())
         },
         {
           name: "ask_user",
           description: "Ask the user 1 to 5 concrete follow-up questions with at least 3 selectable options before making the card.",
-          parameters: askUserParameters()
+          parameters: toGeminiSchema(askUserParameters())
         },
         {
           name: "submit_card",
           description: "Submit a draft or final SillyTavern Character Card V2.",
-          parameters: submitCardParameters(mode)
+          parameters: toGeminiSchema(submitCardParameters(mode))
         }
       ].filter((tool) => filterToolByName(tool.name, options))
     }
   ];
+}
+
+/**
+ * Gemini REST API `functionDeclarations[].parameters` uses an OpenAPI 3.0 Schema
+ * subset and rejects JSON Schema fields like `additionalProperties` and `const`,
+ * as well as `object` types with empty/missing `properties`.
+ */
+export function toGeminiSchema(schema: Record<string, unknown>): Record<string, unknown> {
+  const result: Record<string, unknown> = {};
+
+  for (const [key, value] of Object.entries(schema)) {
+    if (key === "additionalProperties" || key === "$schema" || key === "$defs") {
+      continue;
+    }
+
+    if (key === "const") {
+      if (value !== undefined) {
+        result.enum = [value];
+      }
+      continue;
+    }
+
+    if (key === "properties" && isSchemaRecord(value)) {
+      const sanitizedProps: Record<string, unknown> = {};
+      for (const [propName, propSchema] of Object.entries(value)) {
+        if (!isSchemaRecord(propSchema)) {
+          continue;
+        }
+        const sanitized = toGeminiSchema(propSchema);
+        // Gemini rejects OBJECT schemas without non-empty properties
+        if (sanitized.type === "object" && (!isSchemaRecord(sanitized.properties) || Object.keys(sanitized.properties).length === 0)) {
+          continue;
+        }
+        sanitizedProps[propName] = sanitized;
+      }
+      result.properties = sanitizedProps;
+      continue;
+    }
+
+    if (key === "items" && isSchemaRecord(value)) {
+      result.items = toGeminiSchema(value);
+      continue;
+    }
+
+    result[key] = value;
+  }
+
+  if (Array.isArray(result.required) && isSchemaRecord(result.properties)) {
+    const validKeys = new Set(Object.keys(result.properties));
+    result.required = result.required.filter((name): name is string => typeof name === "string" && validKeys.has(name));
+  }
+
+  return result;
+}
+
+function isSchemaRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 function webSearchParameters() {

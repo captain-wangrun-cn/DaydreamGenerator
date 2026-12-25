@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { buildProviderPayload, enforceInterviewBeforeSubmit, isGeminiProvider, makeLocalDraft, normalizeGeminiBaseUrl, sendLlmTurn, unsupportedMediaWarning } from "@/lib/llm/providers";
 import { buildEditUserPrompt, buildUserPrompt, editorSystemPrompt } from "@/lib/llm/prompt";
-import { openAiEditorTools } from "@/lib/llm/tools";
+import { geminiEditorTools, geminiTools, openAiEditorTools } from "@/lib/llm/tools";
 import { detectMediaKind } from "@/lib/media";
 import type { LlmTurnRequest, MediaAttachment } from "@/lib/llm/types";
 import { normalizeCard } from "@/lib/card-schema";
@@ -538,6 +538,35 @@ describe("Gemini-compatible provider and video media", () => {
         baseUrl: "https://newapi.example.com/wrong"
       }
     })).rejects.toThrow("HTML page instead of JSON");
+  });
+
+  it("sanitizes Gemini tool schemas to remove unsupported JSON Schema keywords and empty objects", () => {
+    const checkSchema = (node: unknown) => {
+      if (!node || typeof node !== "object") return;
+      if (Array.isArray(node)) {
+        node.forEach(checkSchema);
+        return;
+      }
+      const record = node as Record<string, unknown>;
+      expect(record).not.toHaveProperty("additionalProperties");
+      expect(record).not.toHaveProperty("const");
+      if (record.type === "object") {
+        expect(record.properties && typeof record.properties === "object" && Object.keys(record.properties as object).length > 0).toBe(true);
+      }
+      Object.values(record).forEach(checkSchema);
+    };
+
+    const genTools = geminiTools("normal");
+    const editTools = geminiEditorTools();
+    checkSchema(genTools);
+    checkSchema(editTools);
+
+    const submitCard = genTools[0].functionDeclarations.find((tool) => tool.name === "submit_card");
+    const cardProps = ((submitCard?.parameters as Record<string, unknown>).properties as Record<string, Record<string, unknown>>).card;
+    const specProp = (cardProps.properties as Record<string, Record<string, unknown>>).spec;
+    expect(specProp.enum).toEqual(["chara_card_v2"]);
+    const dataProps = ((cardProps.properties as Record<string, Record<string, unknown>>).data.properties) as Record<string, unknown>;
+    expect(dataProps).not.toHaveProperty("extensions");
   });
 
   it("lists Gemini-compatible models via /api/models", async () => {
