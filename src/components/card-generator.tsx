@@ -1423,10 +1423,10 @@ export function CardGenerator() {
               <span>Base URL</span>
               <input
                 value={config.baseUrl ?? ""}
-                placeholder={config.provider === "gemini-compatible" ? "https://your-proxy.example.com/v1beta" : undefined}
+                placeholder={geminiMode ? "https://your-proxy.example.com/v1beta" : undefined}
                 onChange={(event) => updateConfig({ baseUrl: event.target.value })}
               />
-              {config.provider === "gemini-compatible" && (
+              {geminiMode && (
                 <span className="hint">{t.geminiBaseUrlHint}</span>
               )}
             </label>

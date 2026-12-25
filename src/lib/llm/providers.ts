@@ -122,6 +122,9 @@ export async function sendLlmTurn(
 
     let parsed: LlmTurnOrSearchResult;
     try {
+      if (isHtmlResponse(response, responseText)) {
+        throw new Error("Endpoint returned an HTML page instead of JSON. Please check your Base URL (Gemini endpoints usually require /v1beta).");
+      }
       parsed = payload.parser(json, request.kind);
     } catch (error) {
       if (searches.length > 0) {
@@ -791,8 +794,28 @@ function normalizeBaseUrl(url?: string): string {
   return url.trim().replace(/\/+$/, "");
 }
 
-function normalizeGeminiBaseUrl(url?: string): string {
-  return normalizeBaseUrl(url).replace(/\/models$/i, "");
+export function normalizeGeminiBaseUrl(url?: string): string {
+  const normalized = normalizeBaseUrl(url).replace(/\/models$/i, "");
+  if (!normalized) {
+    return "";
+  }
+
+  try {
+    const parsed = new URL(normalized);
+    const trimmedPath = parsed.pathname.replace(/\/+$/, "");
+    if (!trimmedPath || trimmedPath === "/") {
+      parsed.pathname = "/v1beta";
+      return parsed.toString().replace(/\/+$/, "");
+    }
+    if (/\/models$/i.test(trimmedPath)) {
+      const stripped = trimmedPath.replace(/\/models$/i, "");
+      parsed.pathname = stripped || "/v1beta";
+      return parsed.toString().replace(/\/+$/, "");
+    }
+    return normalized;
+  } catch {
+    return normalized;
+  }
 }
 
 function extractProviderError(value: unknown): string | null {
@@ -913,6 +936,15 @@ function getPath<T = unknown>(value: unknown, path: Array<string | number>): T |
   }
 
   return current as T | undefined;
+}
+
+function isHtmlResponse(response: Response, responseText: string): boolean {
+  const contentType = response.headers.get("content-type")?.toLowerCase() ?? "";
+  if (contentType.includes("text/html")) {
+    return true;
+  }
+  const head = responseText.trimStart().slice(0, 64).toLowerCase();
+  return head.startsWith("<!doctype html") || head.startsWith("<html");
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

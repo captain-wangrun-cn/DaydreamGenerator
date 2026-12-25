@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { normalizeGeminiBaseUrl } from "@/lib/llm/providers";
 
 export const runtime = "nodejs";
 
@@ -27,11 +28,11 @@ export async function POST(request: Request) {
     let headers: Record<string, string>;
 
     if (isGeminiFamily) {
-      const resolvedBase = (
+      const resolvedBase = normalizeGeminiBaseUrl(
         provider === "gemini"
           ? (baseUrl || "https://generativelanguage.googleapis.com/v1beta")
           : baseUrl
-      ).replace(/\/+$/, "").replace(/\/models$/i, "");
+      );
 
       if (!resolvedBase) {
         return NextResponse.json({ error: "Gemini-compatible providers need a base URL." }, { status: 400 });

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { buildProviderPayload, enforceInterviewBeforeSubmit, isGeminiProvider, makeLocalDraft, sendLlmTurn, unsupportedMediaWarning } from "@/lib/llm/providers";
+import { buildProviderPayload, enforceInterviewBeforeSubmit, isGeminiProvider, makeLocalDraft, normalizeGeminiBaseUrl, sendLlmTurn, unsupportedMediaWarning } from "@/lib/llm/providers";
 import { buildEditUserPrompt, buildUserPrompt, editorSystemPrompt } from "@/lib/llm/prompt";
 import { openAiEditorTools } from "@/lib/llm/tools";
 import { detectMediaKind } from "@/lib/media";
@@ -501,6 +501,43 @@ describe("Gemini-compatible provider and video media", () => {
     expect(detectMediaKind("application/octet-stream", "clip.MOV")).toBe("video");
     expect(detectMediaKind("video/webm", "clip.webm")).toBe("video");
     expect(detectMediaKind("", "notes.md")).toBe("text");
+  });
+
+  it("appends /v1beta for bare Gemini origin URLs and detects HTML SPA fallbacks clearly", async () => {
+    expect(normalizeGeminiBaseUrl("https://newapi.example.com")).toBe("https://newapi.example.com/v1beta");
+    expect(normalizeGeminiBaseUrl("https://newapi.example.com/")).toBe("https://newapi.example.com/v1beta");
+    expect(normalizeGeminiBaseUrl("https://newapi.example.com/models")).toBe("https://newapi.example.com/v1beta");
+    expect(normalizeGeminiBaseUrl("https://newapi.example.com/v1beta/")).toBe("https://newapi.example.com/v1beta");
+    expect(normalizeGeminiBaseUrl("https://newapi.example.com/v1")).toBe("https://newapi.example.com/v1");
+    expect(normalizeGeminiBaseUrl("https://proxy.example.com/custom-gemini")).toBe("https://proxy.example.com/custom-gemini");
+
+    const payload = buildProviderPayload({
+      ...baseRequest,
+      config: {
+        provider: "gemini",
+        apiKey: "gem-test-key",
+        model: "gemini-2.5-flash",
+        baseUrl: "https://newapi.example.com"
+      }
+    });
+    expect(payload.url).toBe("https://newapi.example.com/v1beta/models/gemini-2.5-flash:generateContent?key=gem-test-key");
+
+    vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+      new Response("<!doctype html><html><title>New API</title></html>", {
+        status: 200,
+        headers: { "Content-Type": "text/html; charset=utf-8" }
+      })
+    );
+
+    await expect(sendLlmTurn({
+      ...baseRequest,
+      config: {
+        provider: "gemini-compatible",
+        apiKey: "gem-test-key",
+        model: "gemini-2.5-flash",
+        baseUrl: "https://newapi.example.com/wrong"
+      }
+    })).rejects.toThrow("HTML page instead of JSON");
   });
 
   it("lists Gemini-compatible models via /api/models", async () => {
